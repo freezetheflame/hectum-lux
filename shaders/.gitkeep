@@ -1,0 +1,1 @@
+# GLSL / Slang shader sources live in this directory and compile to target/shaders/*.spv via build.rs.
