@@ -18,6 +18,9 @@ pub struct Camera {
     pub z_near: f32,
     /// Far clipping plane.
     pub z_far: f32,
+    /// When `true`, LMB drag rotates the camera in-place (FPS free-look) like roaming a CS map!
+    #[serde(default)]
+    pub fps_mode: bool,
 }
 
 impl Default for Camera {
@@ -32,11 +35,29 @@ impl Default for Camera {
             fov_y_deg: 46.0,
             z_near: 0.1,
             z_far: 200.0,
+            fps_mode: false,
         }
     }
 }
 
 impl Camera {
+    pub fn from_eye_and_target(eye: Vec3, target: Vec3, fov_y_deg: f32, fps_mode: bool) -> Self {
+        let offset = eye - target;
+        let distance = offset.length().max(0.5);
+        let pitch_rad = (offset.y / distance).clamp(-0.99, 0.99).asin();
+        let yaw_rad = offset.x.atan2(offset.z);
+        Self {
+            target,
+            distance,
+            yaw_rad,
+            pitch_rad,
+            fov_y_deg,
+            z_near: 0.1,
+            z_far: 250.0,
+            fps_mode,
+        }
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -77,15 +98,27 @@ impl Camera {
         )
     }
 
-    pub fn view_proj_matrix(&self, aspect_ratio: f32) -> Mat4 {
-        self.projection_matrix(aspect_ratio) * self.view_matrix()
-    }
-
     pub fn orbit(&mut self, delta_x_px: f32, delta_y_px: f32) {
         let sensitivity = 0.0065;
         self.yaw_rad -= delta_x_px * sensitivity;
         let max_pitch = 88.0_f32.to_radians();
         self.pitch_rad = (self.pitch_rad + delta_y_px * sensitivity).clamp(-max_pitch, max_pitch);
+    }
+
+    /// Rotates camera view in-place (keeps `eye_position()` fixed) for FPS architectural walkthroughs.
+    pub fn look_fps(&mut self, delta_x_px: f32, delta_y_px: f32) {
+        let eye = self.eye_position();
+        let sensitivity = 0.0045;
+        self.yaw_rad -= delta_x_px * sensitivity;
+        let max_pitch = 85.0_f32.to_radians();
+        self.pitch_rad = (self.pitch_rad + delta_y_px * sensitivity).clamp(-max_pitch, max_pitch);
+        let cos_pitch = self.pitch_rad.cos();
+        let offset = Vec3::new(
+            self.distance * cos_pitch * self.yaw_rad.sin(),
+            self.distance * self.pitch_rad.sin(),
+            self.distance * cos_pitch * self.yaw_rad.cos(),
+        );
+        self.target = eye - offset;
     }
 
     pub fn pan(&mut self, delta_x_px: f32, delta_y_px: f32) {
@@ -100,10 +133,15 @@ impl Camera {
         self.distance = (self.distance * zoom_factor).clamp(0.8, 60.0);
     }
 
-    pub fn translate_local(&mut self, forward: f32, right: f32, up: f32, dt_sec: f32) {
+    pub fn translate_local(&mut self, forward: f32, right: f32, up: f32, dt_sec: f32, sprint: bool) {
         let fwd_xz = Vec3::new(self.forward_dir().x, 0.0, self.forward_dir().z).normalize_or_zero();
         let right_vec = self.right_dir();
-        let speed = (self.distance * 0.9).clamp(2.5, 18.0);
+        let base_speed = if self.fps_mode {
+            4.5
+        } else {
+            (self.distance * 0.9).clamp(2.5, 18.0)
+        };
+        let speed = if sprint { base_speed * 2.5 } else { base_speed };
         let velocity = (fwd_xz * forward + right_vec * right + Vec3::Y * up) * speed * dt_sec;
         self.target += velocity;
     }

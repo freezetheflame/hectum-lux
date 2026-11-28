@@ -1,20 +1,54 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_ray_query : require
 
 const float PI = 3.14159265359;
+const float MAX_PREFILTER_LOD = 6.0;
+const uint NO_TEXTURE = 0xFFFFFFFFu;
 
-// Hardware depth-comparison shadow map (`VK_COMPARE_OP_LESS_OR_EQUAL` + bilinear 2x2 PCF).
+// Set 0: Directional Shadow Map
 layout(set = 0, binding = 0) uniform sampler2DShadow u_shadow_map;
+
+// Set 1: Split-Sum HDR Image-Based Lighting (IBL)
+layout(set = 1, binding = 0) uniform samplerCube u_irradiance_map;
+layout(set = 1, binding = 1) uniform samplerCube u_prefiltered_map;
+layout(set = 1, binding = 2) uniform sampler2D u_brdf_lut;
+
+// Set 2: Screen-Space Ambient Occlusion (SSAO)
+layout(set = 2, binding = 0) uniform sampler2D u_ssao_map;
+
+// Set 3: Vulkan 1.2 Bindless PBR Texture Array (up to 512 textures, 16x Anisotropic)
+layout(set = 3, binding = 0) uniform sampler2D u_bindless_textures[];
+
+// Set 4: Hardware Ray Tracing TLAS (toggleable RT Shadows via VK_KHR_ray_query!)
+layout(set = 4, binding = 0) uniform accelerationStructureEXT u_tlas;
 
 struct MeshVertex {
     vec3 position;
     vec3 normal;
     vec2 uv;
+    vec4 tangent;
+};
+
+struct GpuMaterial {
+    vec4 base_color_factor; // linear RGBA factor
+    vec4 mr_ao_emissive;    // x = metallic_factor, y = roughness_factor, z = alpha_cutoff, w = normal_scale
+    uvec4 tex_indices;      // x = albedo, y = normal, z = metallic_roughness, w = occlusion
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer VertexBuffer {
     MeshVertex vertices[];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer MaterialBuffer {
+    GpuMaterial materials[];
+};
+
+struct GpuPointLight {
+    vec4 pos_radius;      // xyz = world position, w = attenuation radius
+    vec4 color_intensity; // rgb = linear color, w = luminous intensity
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer SceneDataBuffer {
@@ -25,7 +59,15 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Sc
     vec4 sun_color;
     vec4 sky_ambient;
     vec4 ground_ambient;
-    vec4 render_params; // x = shadow_softness, y = shadows_enabled, z = debug_mode, w = z_near
+    vec4 render_params; // x = shadow_softness, y = shadows_enabled, z = debug_mode, w = env_intensity
+    vec4 ibl_params;    // x = env_rotation_rad, y = skybox_blur_lod, z = show_skybox, w = specular_aa
+    vec4 screen_params; // x = inv_screen_w, y = inv_screen_h, z = point_light_count, w = 0
+    MaterialBuffer materials;
+    uvec2 _pad_materials;
+    GpuPointLight point_lights[8];
+    vec4 style_params;        // x = shading_style, y = toon_threshold, z = toon_feather, w = rim_strength
+    vec4 shadow_tint_outline; // rgb = shadow_tint, w = outline_width_px
+    vec4 outline_color_pad;   // rgb = outline_color, w = outline_enabled
 };
 
 layout(push_constant, scalar) uniform MeshPushConstants {
@@ -33,17 +75,18 @@ layout(push_constant, scalar) uniform MeshPushConstants {
     VertexBuffer vertex_buffer;
     mat4 model;
     vec4 base_color_metallic;
-    vec4 material_params; // x = roughness, y = is_grid, z = emissive, w = pattern_id
+    vec4 material_params;  // x = roughness, y = is_grid, z = emissive, w = pattern_id
+    vec4 clearcoat_params; // x = clearcoat [0..1], y = clearcoat_roughness, z = gltf_mat_idx (<0 studio), w = pad
 } pcs;
 
 layout(location = 0) in vec3 v_world_pos;
 layout(location = 1) in vec3 v_world_normal;
 layout(location = 2) in vec2 v_uv;
 layout(location = 3) in vec3 v_local_pos;
+layout(location = 4) in vec4 v_world_tangent;
 
 layout(location = 0) out vec4 out_color;
 
-// 12-tap Poisson disk for smooth, noise-free soft studio shadow penumbra.
 const vec2 POISSON_12[12] = vec2[](
     vec2(-0.326212, -0.405810),
     vec2(-0.840144, -0.073580),
@@ -68,7 +111,12 @@ vec3 aces_tonemap(vec3 x) {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
-// 3D value noise for seamless procedural carved Carrara marble veins (zero UVs required!).
+vec3 rotate_y(vec3 v, float angle) {
+    float s = sin(angle);
+    float c = cos(angle);
+    return vec3(c * v.x + s * v.z, v.y, -s * v.x + c * v.z);
+}
+
 float hash31(vec3 p) {
     p = fract(p * 0.3183099 + 0.1);
     p *= 17.0;
@@ -101,16 +149,14 @@ float fbm3d(vec3 p) {
 
 vec3 eval_surface_pattern(vec3 base_color, int pattern_id, vec3 local_pos, inout float roughness) {
     if (pattern_id == 1) {
-        // 3D Carved Carrara / Gold-Veined Marble
         float turb = fbm3d(local_pos * 3.4);
         float vein = abs(sin((local_pos.x * 3.2 + local_pos.y * 2.1 + local_pos.z * 1.6) + turb * 5.5));
         float dark_vein = pow(1.0 - vein, 7.0);
         float fine_vein = pow(1.0 - abs(sin(local_pos.y * 9.0 + turb * 9.0)), 12.0);
         vec3 vein_col = base_color * 0.22 + vec3(0.05, 0.06, 0.08);
-        roughness = clamp(roughness + dark_vein * 0.18, 0.05, 1.0);
+        roughness = clamp(roughness + dark_vein * 0.18, 0.04, 1.0);
         return mix(base_color, vein_col, clamp(dark_vein * 0.85 + fine_vein * 0.35, 0.0, 1.0));
     } else if (pattern_id == 2) {
-        // Crisp 3D Spatial Checkerboard (anti-aliased via screen-space derivatives)
         vec3 scaled = local_pos * 5.0;
         vec3 fw = max(fwidth(scaled), vec3(1e-4));
         vec3 tri = (abs(fract(scaled * 0.5) - 0.5) - 0.25) / fw;
@@ -118,7 +164,6 @@ vec3 eval_surface_pattern(vec3 base_color, int pattern_id, vec3 local_pos, inout
         float checker = 0.5 + 0.5 * s.x * s.y * s.z;
         return mix(base_color * 0.24, base_color, checker);
     } else if (pattern_id == 3) {
-        // Anodized Contour Topographic Bands
         float y_scaled = local_pos.y * 14.0;
         float fw = max(fwidth(y_scaled), 1e-3);
         float stripe = smoothstep(0.0, fw * 1.5, abs(fract(y_scaled) - 0.5) - 0.08);
@@ -127,7 +172,7 @@ vec3 eval_surface_pattern(vec3 base_color, int pattern_id, vec3 local_pos, inout
     return base_color;
 }
 
-vec3 eval_studio_grid(vec3 base_floor, vec3 world_pos) {
+vec3 eval_studio_grid(vec3 base_floor, vec3 world_pos, float rim_ring) {
     vec2 coord = world_pos.xz;
     vec2 deriv = fwidth(coord);
 
@@ -140,33 +185,53 @@ vec3 eval_studio_grid(vec3 base_floor, vec3 world_pos) {
     float line5 = 1.0 - min(min(grid5.x, grid5.y), 1.0);
 
     float axis_z = 1.0 - min(abs(coord.x) / max(deriv.x * 1.6, 1e-4), 1.0);
-    float axis_x = 1.0 - min(abs(coord.y) / max(deriv.y * 1.6, 1e-4), 1.0);
+    float axis_x = 1.0 - min(abs(coord.y) / max(deriv.y * 1.6, 1.6e-4), 1.0);
 
     float dist = length(world_pos.xz);
-    float fade = exp(-dist * 0.055);
+    float fade = exp(-dist * 0.12);
 
     vec3 col = base_floor;
-    col = mix(col, vec3(0.08, 0.11, 0.16), line1 * 0.55 * fade);
-    col = mix(col, vec3(0.16, 0.22, 0.32), line5 * 0.85 * fade);
-    col = mix(col, vec3(0.65, 0.14, 0.18), axis_x * 0.90 * fade);
-    col = mix(col, vec3(0.14, 0.36, 0.78), axis_z * 0.90 * fade);
+    col = mix(col, vec3(0.09, 0.12, 0.18), line1 * 0.55 * fade);
+    col = mix(col, vec3(0.18, 0.25, 0.38), line5 * 0.85 * fade);
+    col = mix(col, vec3(0.68, 0.15, 0.20), axis_x * 0.85 * fade);
+    col = mix(col, vec3(0.15, 0.38, 0.82), axis_z * 0.85 * fade);
+    col = mix(col, vec3(0.22, 0.34, 0.55), rim_ring * 0.75);
     return col;
 }
 
-// Evaluates Percentage-Closer Filtered (PCF) soft directional shadow visibility in [0.0..1.0].
 float compute_shadow_factor(vec3 world_pos, vec3 N, vec3 L) {
     if (pcs.scene.render_params.y < 0.5) {
         return 1.0;
     }
 
-    // Slope-scaled normal offset bias prevents "Shadow Acne" stripes on grazing curved surfaces!
+    // Toggleable Hardware Ray-Traced Sun Shadows (`screen_params.w > 0.5`) via RTX RT Cores!
+    if (pcs.scene.screen_params.w > 0.5) {
+        if (dot(N, L) <= 0.0) {
+            return 0.0;
+        }
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(
+            rq,
+            u_tlas,
+            gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+            0xFF,
+            world_pos + N * 0.012,
+            0.002,
+            L,
+            200.0
+        );
+        while (rayQueryProceedEXT(rq)) {}
+        return (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+            ? 1.0
+            : 0.0;
+    }
+
     float sin_theta = sqrt(max(1.0 - max(dot(N, L), 0.0) * max(dot(N, L), 0.0), 0.0));
     vec3 biased_pos = world_pos + N * (0.006 + 0.014 * sin_theta);
 
     vec4 light_clip = pcs.scene.light_view_proj * vec4(biased_pos, 1.0);
     vec3 light_ndc = light_clip.xyz / light_clip.w;
 
-    // Matches Pass 0 negative-height viewport: X in [-1,1]->[0,1], Y in [+1,-1]->[0,1]
     vec2 shadow_uv = vec2(light_ndc.x * 0.5 + 0.5, 0.5 - light_ndc.y * 0.5);
     float receiver_z = light_ndc.z - 0.0006;
 
@@ -178,7 +243,6 @@ float compute_shadow_factor(vec3 world_pos, vec3 N, vec3 L) {
     vec2 texel_size = 1.0 / vec2(textureSize(u_shadow_map, 0));
     vec2 radius_uv = texel_size * (0.6 + softness * 1.4);
 
-    // Per-pixel random rotation angle breaks regular PCF banding into smooth penumbra.
     float angle = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) * 2.0 * PI;
     float s = sin(angle);
     float c = cos(angle);
@@ -210,82 +274,299 @@ vec3 fresnel_schlick(float cos_theta, vec3 F0) {
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
+vec3 fresnel_schlick_roughness(float cos_theta, vec3 F0, float roughness) {
+    return F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+// Tokuyoshi & Kaplanyan (JCGT 2021) Geometric Specular Anti-Aliasing:
+// Suppresses crumpled-foil specular aliasing on bumpy scanned meshes like the Stanford Bunny!
+float apply_geometric_specular_aa(vec3 raw_normal, float perceptual_roughness, float strength) {
+    if (strength <= 0.001) {
+        return perceptual_roughness;
+    }
+    vec3 dndu = dFdx(raw_normal);
+    vec3 dndv = dFdy(raw_normal);
+    float variance = strength * 0.35 * (dot(dndu, dndu) + dot(dndv, dndv));
+    float kernel_roughness2 = min(2.0 * variance, 0.22);
+    float alpha = perceptual_roughness * perceptual_roughness;
+    float filtered_alpha2 = clamp(alpha * alpha + kernel_roughness2, 0.0, 1.0);
+    return clamp(sqrt(sqrt(filtered_alpha2)), 0.04, 1.0);
+}
+
+// Sebastien Lagarde (Frostbite SIGGRAPH 2014) Specular Occlusion from Ambient Occlusion:
+// Prevents bright skybox reflections from leaking inside occluded ear canals & leg creases!
+float compute_specular_occlusion(float ndotv, float ao, float roughness) {
+    return clamp(pow(ndotv + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+}
+
 void main() {
+    float is_grid = pcs.material_params.y;
+    float rim_ring = 0.0;
+    int gltf_mat_idx = int(pcs.clearcoat_params.z);
+
+    if (gltf_mat_idx < 0 && is_grid > 0.5 && pcs.scene.ibl_params.z > 0.5) {
+        float r = length(v_world_pos.xz);
+        if (r > 7.5) {
+            discard;
+        }
+        float fw = max(fwidth(r), 1e-3);
+        rim_ring = 1.0 - smoothstep(0.0, fw * 2.5, abs(r - 7.42) - 0.03);
+    }
+
     vec3 N = normalize(v_world_normal);
+    if (!gl_FrontFacing) {
+        N = -N;
+    }
     vec3 V = normalize(pcs.scene.camera_pos.xyz - v_world_pos);
     vec3 L = normalize(pcs.scene.sun_dir_intensity.xyz);
     vec3 H = normalize(V + L);
 
+    vec2 screen_uv = gl_FragCoord.xy * pcs.scene.screen_params.xy;
+    float ao = textureLod(u_ssao_map, screen_uv, 0.0).r;
+
+    vec3 albedo = pcs.base_color_metallic.rgb;
+    float metallic = clamp(pcs.base_color_metallic.a, 0.0, 1.0);
+    float raw_roughness = clamp(pcs.material_params.x, 0.04, 1.0);
+    float emissive = pcs.material_params.z;
+    int pattern_id = int(pcs.material_params.w + 0.5);
+    float clearcoat = clamp(pcs.clearcoat_params.x, 0.0, 1.0);
+    float clearcoat_roughness = clamp(pcs.clearcoat_params.y, 0.04, 0.6);
+
+    if (gltf_mat_idx >= 0) {
+        // Bindless glTF 2.0 PBR Material Path (Albedo + Normal Map + Metallic-Roughness + AO + Alpha Mask)
+        GpuMaterial mat = pcs.scene.materials.materials[gltf_mat_idx];
+        vec4 base_sample = mat.base_color_factor;
+        if (mat.tex_indices.x != NO_TEXTURE) {
+            base_sample *= texture(u_bindless_textures[nonuniformEXT(mat.tex_indices.x)], v_uv);
+        }
+        float alpha_cutoff = mat.mr_ao_emissive.z;
+        if (alpha_cutoff > 0.0 && base_sample.a < alpha_cutoff) {
+            discard;
+        }
+        albedo = base_sample.rgb;
+
+        metallic = mat.mr_ao_emissive.x;
+        raw_roughness = mat.mr_ao_emissive.y;
+        if (mat.tex_indices.z != NO_TEXTURE) {
+            vec4 mr_tex = texture(u_bindless_textures[nonuniformEXT(mat.tex_indices.z)], v_uv);
+            raw_roughness *= mr_tex.g;
+            metallic *= mr_tex.b;
+        }
+        metallic = clamp(metallic, 0.0, 1.0);
+        raw_roughness = clamp(raw_roughness, 0.04, 1.0);
+
+        if (mat.tex_indices.w != NO_TEXTURE) {
+            float tex_ao = texture(u_bindless_textures[nonuniformEXT(mat.tex_indices.w)], v_uv).r;
+            ao *= mix(1.0, tex_ao, 0.85);
+        }
+
+        if (mat.tex_indices.y != NO_TEXTURE) {
+            vec3 map_n = texture(u_bindless_textures[nonuniformEXT(mat.tex_indices.y)], v_uv).xyz * 2.0 - 1.0;
+            vec3 T = v_world_tangent.xyz - N * dot(N, v_world_tangent.xyz);
+            float t_len2 = dot(T, T);
+            if (t_len2 > 1e-6) {
+                T *= inversesqrt(t_len2);
+                vec3 B = cross(N, T) * v_world_tangent.w;
+                N = normalize(T * map_n.x + B * map_n.y + N * map_n.z);
+            }
+        }
+        emissive = 0.0;
+        clearcoat = 0.0;
+    } else if (is_grid > 0.5) {
+        albedo = eval_studio_grid(albedo, v_world_pos, rim_ring);
+    } else {
+        albedo = eval_surface_pattern(albedo, pattern_id, v_local_pos, raw_roughness);
+    }
+
+    float env_rot = pcs.scene.ibl_params.x;
+    float env_intensity = pcs.scene.render_params.w;
     int debug_mode = int(pcs.scene.render_params.z + 0.5);
 
-    // Educational CG Debug Views!
     if (debug_mode == 1) {
-        // World-space surface normals mapped from [-1, +1] -> [0, 1] RGB
+        // SSAO X-Ray inspection!
+        out_color = vec4(vec3(pow(ao, 2.2)), 1.0);
+        return;
+    }
+    if (debug_mode == 2) {
+        vec3 R_env = rotate_y(reflect(-V, N), env_rot);
+        vec3 refl_hdr = textureLod(u_prefiltered_map, R_env, 0.0).rgb * env_intensity;
+        out_color = vec4(aces_tonemap(refl_hdr), 1.0);
+        return;
+    }
+    if (debug_mode == 3) {
         vec3 n_vis = N * 0.5 + 0.5;
-        // Convert display RGB to linear so sRGB swapchain shows exact intuitive [0..1] colors
         out_color = vec4(pow(clamp(n_vis, 0.0, 1.0), vec3(2.2)), 1.0);
         return;
     }
 
     float shadow = compute_shadow_factor(v_world_pos, N, L);
 
-    if (debug_mode == 2) {
-        // Pure Shadow Factor & NdotL Mask inspection
-        float shade = mix(0.06, 1.0, shadow) * (0.25 + 0.75 * max(dot(N, L), 0.0));
+    if (debug_mode == 4) {
+        float shade = mix(0.06, 1.0, shadow) * ao;
         out_color = vec4(vec3(shade), 1.0);
         return;
     }
 
-    if (debug_mode == 3) {
-        // Linearized distance from camera visualization
-        float dist = length(pcs.scene.camera_pos.xyz - v_world_pos);
-        float norm_d = clamp(1.0 - dist / 16.0, 0.0, 1.0);
-        vec3 depth_col = mix(vec3(0.02, 0.05, 0.14), vec3(0.25, 0.92, 0.98), norm_d * norm_d);
-        out_color = vec4(depth_col, 1.0);
-        return;
-    }
+    float roughness = apply_geometric_specular_aa(N, raw_roughness, pcs.scene.ibl_params.w);
 
-    vec3 albedo = pcs.base_color_metallic.rgb;
-    float metallic = clamp(pcs.base_color_metallic.a, 0.0, 1.0);
-    float roughness = clamp(pcs.material_params.x, 0.05, 1.0);
-    float is_grid = pcs.material_params.y;
-    float emissive = pcs.material_params.z;
-    int pattern_id = int(pcs.material_params.w + 0.5);
-
-    if (is_grid > 0.5) {
-        albedo = eval_studio_grid(albedo, v_world_pos);
-    } else {
-        albedo = eval_surface_pattern(albedo, pattern_id, v_local_pos, roughness);
-    }
-
-    // Cook-Torrance microfacet BRDF modulated by real-time PCF soft shadow factor
+    // 1. Direct Sun Light (Base Layer + Optional Clearcoat Glaze Layer!)
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
-    float NDF = distribution_ggx(N, H, roughness);
-    float ndotv = max(dot(N, V), 0.001);
+    float ndotv = max(dot(N, V), 1e-3);
     float ndotl = max(dot(N, L), 0.0);
-    float G = geometry_schlick_ggx(ndotv, roughness) * geometry_schlick_ggx(ndotl, roughness);
-    vec3 F = fresnel_schlick(max(dot(H, V), 0.0), F0);
+    float vdoth = max(dot(V, H), 0.0);
 
-    vec3 specular = (NDF * G * F) / max(4.0 * ndotv * ndotl, 1e-4);
-    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    float NDF = distribution_ggx(N, H, roughness);
+    float G = geometry_schlick_ggx(ndotv, roughness) * geometry_schlick_ggx(ndotl, roughness);
+    vec3 F_sun = fresnel_schlick(vdoth, F0);
+
+    vec3 specular_sun = (NDF * G * F_sun) / max(4.0 * ndotv * ndotl, 1e-4);
+    vec3 kD_sun = (vec3(1.0) - F_sun) * (1.0 - metallic);
+
+    // Clearcoat layer (IOR = 1.5 -> F0 = 0.04, e.g. glazed porcelain / car lacquer)
+    float cc_rough = apply_geometric_specular_aa(v_world_normal, clearcoat_roughness, pcs.scene.ibl_params.w * 0.5);
+    float Fc_sun = fresnel_schlick(vdoth, vec3(0.04)).r * clearcoat;
+    float Dc = distribution_ggx(N, H, cc_rough);
+    float Gc = geometry_schlick_ggx(ndotv, cc_rough) * geometry_schlick_ggx(ndotl, cc_rough);
+    float clearcoat_sun = (Dc * Gc * Fc_sun) / max(4.0 * ndotv * ndotl, 1e-4);
 
     vec3 sun_radiance = pcs.scene.sun_color.rgb * pcs.scene.sun_dir_intensity.w;
-    vec3 direct_light = (kD * albedo / PI + specular) * sun_radiance * ndotl * shadow;
+    vec3 direct_light = ((kD_sun * albedo / PI + specular_sun) * (1.0 - Fc_sun) + vec3(clearcoat_sun)) * sun_radiance * ndotl * shadow;
 
-    // Ground contact ambient darkening near y = 0 + hemisphere sky/ground irradiance
-    float hemi_factor = N.y * 0.5 + 0.5;
-    vec3 ambient_irradiance = mix(pcs.scene.ground_ambient.rgb, pcs.scene.sky_ambient.rgb, hemi_factor);
-    vec3 ambient_diffuse = kD * albedo * ambient_irradiance;
-    vec3 rim_env = fresnel_schlick(ndotv, F0) * pcs.scene.sky_ambient.rgb * (1.0 - roughness * 0.7) * (0.35 + 0.65 * shadow);
+    // 2. Split-Sum IBL + Kulla-Conty Multiscattering + SSAO & Lagarde Specular Occlusion!
+    vec3 N_env = rotate_y(N, env_rot);
+    vec3 R_env = rotate_y(reflect(-V, N), env_rot);
 
-    vec3 hdr_color = direct_light + ambient_diffuse + rim_env + albedo * emissive;
-    vec3 ldr_linear = aces_tonemap(hdr_color);
+    vec3 irradiance = texture(u_irradiance_map, N_env).rgb;
+    vec3 prefiltered_color = textureLod(u_prefiltered_map, R_env, roughness * MAX_PREFILTER_LOD).rgb;
+    vec2 env_brdf = texture(u_brdf_lut, vec2(ndotv, roughness)).rg;
 
-    if (is_grid > 0.5) {
-        float dist = length(v_world_pos.xz);
-        float fog = clamp(1.0 - exp(-dist * dist * 0.0012), 0.0, 1.0);
-        ldr_linear = mix(ldr_linear, pcs.scene.ground_ambient.rgb * 0.35, fog);
+    vec3 F_ibl = fresnel_schlick_roughness(ndotv, F0, roughness);
+    vec3 FssEss = F_ibl * env_brdf.x + env_brdf.y;
+
+    float Ess = env_brdf.x + env_brdf.y;
+    float Ems = 1.0 - Ess;
+    vec3 Favg = F0 + (1.0 - F0) / 21.0;
+    vec3 Fms = FssEss * Favg / max(vec3(1.0) - Ems * Favg, vec3(1e-4));
+    vec3 kD_ibl = max(vec3(1.0) - FssEss - Fms * Ems, vec3(0.0)) * (1.0 - metallic);
+
+    float spec_ao = compute_specular_occlusion(ndotv, ao, roughness);
+    float shadow_spec_occ = is_grid > 0.5 ? mix(0.35, 1.0, shadow) : mix(0.72, 1.0, shadow);
+    float combined_spec_occ = spec_ao * shadow_spec_occ;
+
+    vec3 base_spec_ibl = (FssEss * prefiltered_color + Fms * Ems * irradiance * ao) * combined_spec_occ;
+    vec3 base_diff_ibl = kD_ibl * albedo * irradiance * ao * (is_grid > 0.5 ? mix(0.45, 1.0, shadow) : 1.0);
+
+    // Clearcoat IBL reflection
+    float Fc_ibl = fresnel_schlick_roughness(ndotv, vec3(0.04), cc_rough).r * clearcoat;
+    vec3 cc_prefiltered = textureLod(u_prefiltered_map, R_env, cc_rough * MAX_PREFILTER_LOD).rgb;
+    float cc_spec_occ = compute_specular_occlusion(ndotv, ao, cc_rough) * shadow_spec_occ;
+    vec3 cc_spec_ibl = cc_prefiltered * Fc_ibl * cc_spec_occ;
+
+    vec3 ibl_light = ((base_diff_ibl + base_spec_ibl) * (1.0 - Fc_ibl) + cc_spec_ibl) * env_intensity;
+
+    // 3. Dynamic Point Lights (Sponza flickering fire braziers & accent lights)
+    vec3 point_light_sum = vec3(0.0);
+    int light_count = clamp(int(pcs.scene.screen_params.z + 0.5), 0, 8);
+    for (int i = 0; i < light_count; ++i) {
+        GpuPointLight pl = pcs.scene.point_lights[i];
+        vec3 to_light = pl.pos_radius.xyz - v_world_pos;
+        float dist = length(to_light);
+        float radius = max(pl.pos_radius.w, 0.1);
+        if (dist < radius) {
+            vec3 Lp = to_light / max(dist, 1e-4);
+            float ndotl_p = max(dot(N, Lp), 0.0);
+            if (ndotl_p > 0.0) {
+                float r_ratio = dist / radius;
+                float r2 = r_ratio * r_ratio;
+                float window = clamp(1.0 - r2 * r2, 0.0, 1.0);
+                float atten = (window * window) / (dist * dist + 0.35);
+
+                vec3 Hp = normalize(V + Lp);
+                float vdoth_p = max(dot(V, Hp), 0.0);
+                float NDF_p = distribution_ggx(N, Hp, roughness);
+                float G_p = geometry_schlick_ggx(ndotv, roughness) * geometry_schlick_ggx(ndotl_p, roughness);
+                vec3 F_p = fresnel_schlick(vdoth_p, F0);
+                vec3 spec_p = (NDF_p * G_p * F_p) / max(4.0 * ndotv * ndotl_p, 1e-4);
+                vec3 kD_p = (vec3(1.0) - F_p) * (1.0 - metallic);
+                vec3 rad_p = pl.color_intensity.rgb * pl.color_intensity.w * atten;
+                point_light_sum += (kD_p * albedo / PI + spec_p) * rad_p * ndotl_p;
+            }
+        }
     }
 
-    out_color = vec4(ldr_linear, 1.0);
+    // Output pure linear HDR radiance into `R16G16B16A16_SFLOAT` (Bloom + ACES Tonemap run in Post-Process!)
+    int shading_style = int(pcs.scene.style_params.x + 0.5);
+    vec3 hdr_color = direct_light + point_light_sum + ibl_light + albedo * emissive;
+
+    if (shading_style == 1 && is_grid < 0.5) {
+        // --- STYLE 1: Arknights: Endfield Stylized Semi-Realistic PBR ---
+        // Combines crisp PBR micro-detail + warm SSS terminator + clean silhouette rim lighting!
+        float thresh = pcs.scene.style_params.y;
+        float feather = max(pcs.scene.style_params.z, 0.08);
+        float rim_str = pcs.scene.style_params.w;
+        float raw_ndl = dot(N, L);
+        float half_l = clamp(raw_ndl * 0.5 + 0.5, 0.0, 1.0);
+        float sss_band = exp(-pow((half_l - thresh) / (feather * 1.35), 2.0)) * (1.0 - metallic);
+        vec3 sss_glow = albedo * vec3(1.18, 0.62, 0.42) * sss_band * 0.24 * sun_radiance * mix(0.35, 1.0, shadow);
+
+        // Cool stylized shadow tint lift so dark areas stay cinematic instead of muddy grey
+        float shadow_mask = 1.0 - clamp(ndotl * shadow * 1.4, 0.0, 1.0);
+        vec3 cool_lift = albedo * pcs.scene.shadow_tint_outline.rgb * shadow_mask * (1.0 - metallic) * 0.16 * env_intensity;
+
+        // Crisp directional Fresnel rim light (separates character silhouette from dark industrial backgrounds)
+        float rim_f = pow(clamp(1.0 - ndotv, 0.0, 1.0), 3.1);
+        float rim_dir = smoothstep(-0.25, 0.55, raw_ndl);
+        vec3 rim_col = mix(pcs.scene.sun_color.rgb, vec3(0.68, 0.85, 1.0), 0.35);
+        vec3 endfield_rim = rim_col * rim_f * rim_dir * rim_str * mix(0.45, 1.0, ao) * 0.85;
+
+        hdr_color = hdr_color + sss_glow + cool_lift + endfield_rim;
+    } else if (shading_style == 2 && is_grid < 0.5) {
+        // --- STYLE 2: Genshin Impact / Classic Anime Cel-Shaded NPR ---
+        float thresh = pcs.scene.style_params.y;
+        float feather = max(pcs.scene.style_params.z, 0.01);
+        float rim_str = pcs.scene.style_params.w;
+
+        float raw_ndl = dot(N, L);
+        float half_l = raw_ndl * 0.5 + 0.5;
+        float cel_val = min(half_l, mix(0.22, 1.0, shadow));
+        float cel_ramp = smoothstep(thresh - feather, thresh + feather, cel_val);
+
+        // Warm saturated terminator band right at the cel shadow boundary (Genshin signature!)
+        float term_band = (1.0 - abs(cel_ramp * 2.0 - 1.0)) * (1.0 - metallic);
+        vec3 shadow_col = albedo * pcs.scene.shadow_tint_outline.rgb;
+        vec3 lit_col = albedo * mix(vec3(1.0), pcs.scene.sun_color.rgb, 0.22);
+        vec3 cel_diff = mix(shadow_col, lit_col, cel_ramp)
+            + albedo * vec3(0.42, 0.14, 0.06) * term_band * 0.45;
+
+        // Quantized crisp anime specular highlight + Kajiya-Kay Hair Angel-Ring highlight!
+        float ndoth = max(dot(N, H), 0.0);
+        float spec_exp = mix(96.0, 10.0, roughness);
+        float spec_raw = pow(ndoth, spec_exp) * shadow;
+        float spec_step = smoothstep(0.36, 0.48, spec_raw);
+
+        vec3 ref_axis = (abs(N.x) < 0.9) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0);
+        vec3 strand_t = normalize(cross(N, ref_axis) + N * 0.10);
+        float tdoth = dot(strand_t, H);
+        float sin_th = sqrt(max(1.0 - tdoth * tdoth, 0.0));
+        float angel_ring = smoothstep(0.58, 0.74, pow(sin_th, 36.0)) * shadow * (1.0 - metallic) * smoothstep(0.15, 0.65, half_l);
+
+        vec3 cel_spec = mix(vec3(1.0), albedo, metallic) * (spec_step * mix(0.28, 1.10, metallic) + angel_ring * 0.28) * sun_radiance * 0.38;
+
+        // Stepped anime Fresnel rim light
+        float rim_f = pow(clamp(1.0 - ndotv, 0.0, 1.0), 2.8);
+        float rim_step = smoothstep(0.36, 0.50, rim_f) * smoothstep(-0.2, 0.4, half_l);
+        vec3 cel_rim = mix(albedo, vec3(1.0, 0.96, 0.90), 0.72) * rim_step * rim_str * 0.85;
+
+        // Clean flat anime illumination + subtle AO + metallic IBL glint + point lights
+        float sun_scale = clamp(pcs.scene.sun_dir_intensity.w * 0.38, 0.45, 1.55);
+        vec3 metal_refl = base_spec_ibl * metallic * env_intensity * 0.65;
+        hdr_color = cel_diff * sun_scale * mix(0.78, 1.0, ao)
+            + cel_spec
+            + cel_rim
+            + metal_refl
+            + point_light_sum * 0.85
+            + albedo * emissive;
+    }
+
+    out_color = vec4(hdr_color, 1.0);
 }

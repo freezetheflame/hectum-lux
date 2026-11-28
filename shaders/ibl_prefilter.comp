@@ -1,0 +1,116 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_equirect_hdr;
+layout(rgba16f, set = 0, binding = 1) uniform writeonly image2DArray u_prefiltered_mip;
+
+layout(push_constant) uniform PrefilterPushConstants {
+    float roughness;
+} pcs;
+
+const float PI = 3.14159265359;
+const float TWO_PI = 6.28318530718;
+
+vec3 cube_face_uv_to_dir(uint face, vec2 uv) {
+    switch (face) {
+        case 0u: return normalize(vec3( 1.0, -uv.y, -uv.x));
+        case 1u: return normalize(vec3(-1.0, -uv.y,  uv.x));
+        case 2u: return normalize(vec3( uv.x,  1.0,  uv.y));
+        case 3u: return normalize(vec3( uv.x, -1.0, -uv.y));
+        case 4u: return normalize(vec3( uv.x, -uv.y,  1.0));
+        default: return normalize(vec3(-uv.x, -uv.y, -1.0));
+    }
+}
+
+vec2 dir_to_equirect_uv(vec3 d) {
+    float u = atan(d.z, d.x) / TWO_PI + 0.5;
+    float v = acos(clamp(d.y, -1.0, 1.0)) / PI;
+    return vec2(u, v);
+}
+
+float radical_inverse_vdc(uint bits) {
+    bits = (bits << 16u) | (bits >> 16u);
+    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+    return float(bits) * 2.3283064365386963e-10;
+}
+
+vec2 hammersley(uint i, uint N) {
+    return vec2(float(i) / float(N), radical_inverse_vdc(i));
+}
+
+float distribution_ggx(float ndoth, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float denom = (ndoth * ndoth) * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denom * denom, 1e-6);
+}
+
+vec3 importance_sample_ggx(vec2 xi, vec3 N, float roughness) {
+    float a = roughness * roughness;
+    float phi = TWO_PI * xi.x;
+    float cos_theta = sqrt((1.0 - xi.y) / max(1.0 + (a * a - 1.0) * xi.y, 1e-6));
+    float sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
+
+    vec3 H = vec3(cos(phi) * sin_theta, sin(phi) * sin_theta, cos_theta);
+    vec3 up = abs(N.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tangent = normalize(cross(up, N));
+    vec3 bitangent = cross(N, tangent);
+
+    return normalize(tangent * H.x + bitangent * H.y + N * H.z);
+}
+
+void main() {
+    ivec3 size = imageSize(u_prefiltered_mip);
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    if (gid.x >= size.x || gid.y >= size.y || gid.z >= 6) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid.xy) + 0.5) / vec2(size.xy) * 2.0 - 1.0;
+    vec3 N = cube_face_uv_to_dir(uint(gid.z), uv);
+
+    if (pcs.roughness <= 0.001) {
+        vec3 exact = textureLod(u_equirect_hdr, dir_to_equirect_uv(N), 0.0).rgb;
+        imageStore(u_prefiltered_mip, gid, vec4(exact, 1.0));
+        return;
+    }
+
+    vec3 R = N;
+    vec3 V = R;
+
+    const uint SAMPLE_COUNT = 256u;
+    vec2 eq_size = vec2(textureSize(u_equirect_hdr, 0));
+    // Solid angle of 1 source panorama texel (`4*PI / (W * H)`).
+    float sa_texel = (4.0 * PI) / max(eq_size.x * eq_size.y, 1.0);
+
+    vec3 prefiltered_color = vec3(0.0);
+    float total_weight = 0.0;
+
+    for (uint i = 0u; i < SAMPLE_COUNT; ++i) {
+        vec2 xi = hammersley(i, SAMPLE_COUNT);
+        vec3 H = importance_sample_ggx(xi, N, pcs.roughness);
+        vec3 L = normalize(2.0 * dot(V, H) * H - V);
+
+        float ndotl = max(dot(N, L), 0.0);
+        if (ndotl > 0.0) {
+            // Chetan Jags PDF-based mip selection eliminates blotchy ringing on curved scans!
+            float ndoth = max(dot(N, H), 0.0);
+            float hdotv = max(dot(H, V), 1e-4);
+            float D = distribution_ggx(ndoth, pcs.roughness);
+            float pdf = (D * ndoth / (4.0 * hdotv)) + 1e-4;
+            float sa_sample = 1.0 / (float(SAMPLE_COUNT) * pdf);
+            float mip_level = max(0.5 * log2(sa_sample / sa_texel) + 1.0, 0.0);
+
+            vec3 sample_hdr = textureLod(u_equirect_hdr, dir_to_equirect_uv(L), mip_level).rgb;
+            prefiltered_color += sample_hdr * ndotl;
+            total_weight += ndotl;
+        }
+    }
+
+    prefiltered_color /= max(total_weight, 1e-4);
+    imageStore(u_prefiltered_mip, gid, vec4(prefiltered_color, 1.0));
+}

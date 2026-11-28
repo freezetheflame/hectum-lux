@@ -6,16 +6,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::scene::obj_loader::load_obj_normalized;
 
-/// 3D vertex packed with position, surface normal, and texture coordinates (`32` bytes).
+/// 3D vertex packed with position, surface normal, UV, and tangent+handedness (`48` bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeshVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
+    /// Unit tangent along +U (`xyz`) and bitangent handedness sign (`w = +1.0` or `-1.0`).
+    pub tangent: [f32; 4],
 }
 
-// SAFETY: `MeshVertex` is `#[repr(C)]` containing 8 `f32` values (`32` bytes, `align = 4`) with zero padding.
+// SAFETY: `MeshVertex` is `#[repr(C)]` containing 12 `f32` values (`48` bytes, `align = 4`) with zero padding.
 unsafe impl Zeroable for MeshVertex {}
 // SAFETY: Every bit pattern is valid for `[f32; N]` fields with zero padding.
 unsafe impl Pod for MeshVertex {}
@@ -77,43 +79,37 @@ impl CpuMesh {
     pub fn plane(half_extent: f32) -> Self {
         let e = half_extent;
         let n = [0.0, 1.0, 0.0];
+        let t = [1.0, 0.0, 0.0, 1.0];
         let vertices = vec![
-            MeshVertex { position: [-e, 0.0,  e], normal: n, uv: [0.0, 1.0] },
-            MeshVertex { position: [ e, 0.0,  e], normal: n, uv: [1.0, 1.0] },
-            MeshVertex { position: [ e, 0.0, -e], normal: n, uv: [1.0, 0.0] },
-            MeshVertex { position: [-e, 0.0, -e], normal: n, uv: [0.0, 0.0] },
+            MeshVertex { position: [-e, 0.0,  e], normal: n, uv: [0.0, 1.0], tangent: t },
+            MeshVertex { position: [ e, 0.0,  e], normal: n, uv: [1.0, 1.0], tangent: t },
+            MeshVertex { position: [ e, 0.0, -e], normal: n, uv: [1.0, 0.0], tangent: t },
+            MeshVertex { position: [-e, 0.0, -e], normal: n, uv: [0.0, 0.0], tangent: t },
         ];
-        // Counter-clockwise from above (+Y): (-e, e) -> (e, e) -> (e, -e) -> (-e, -e)
         let indices = vec![0, 1, 2, 0, 2, 3];
         Self { vertices, indices }
     }
 
     pub fn cube(size: f32) -> Self {
         let h = size * 0.5;
-        // 6 faces with sharp per-face normals, CCW winding from outside
-        let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
-            // +Z front
-            ([0.0, 0.0, 1.0], [[-h, -h, h], [h, -h, h], [h, h, h], [-h, h, h]]),
-            // -Z back
-            ([0.0, 0.0, -1.0], [[h, -h, -h], [-h, -h, -h], [-h, h, -h], [h, h, -h]]),
-            // +X right
-            ([1.0, 0.0, 0.0], [[h, -h, h], [h, -h, -h], [h, h, -h], [h, h, h]]),
-            // -X left
-            ([-1.0, 0.0, 0.0], [[-h, -h, -h], [-h, -h, h], [-h, h, h], [-h, h, -h]]),
-            // +Y top
-            ([0.0, 1.0, 0.0], [[-h, h, h], [h, h, h], [h, h, -h], [-h, h, -h]]),
-            // -Y bottom
-            ([0.0, -1.0, 0.0], [[-h, -h, -h], [h, -h, -h], [h, -h, h], [-h, -h, h]]),
+        type CubeFace = ([f32; 3], [f32; 4], [[f32; 3]; 4]);
+        let faces: [CubeFace; 6] = [
+            ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [[-h, -h, h], [h, -h, h], [h, h, h], [-h, h, h]]),
+            ([0.0, 0.0, -1.0], [-1.0, 0.0, 0.0, 1.0], [[h, -h, -h], [-h, -h, -h], [-h, h, -h], [h, h, -h]]),
+            ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 1.0], [[h, -h, h], [h, -h, -h], [h, h, -h], [h, h, h]]),
+            ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0], [[-h, -h, -h], [-h, -h, h], [-h, h, h], [-h, h, -h]]),
+            ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 1.0], [[-h, h, h], [h, h, h], [h, h, -h], [-h, h, -h]]),
+            ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0, 1.0], [[-h, -h, -h], [h, -h, -h], [h, -h, h], [-h, -h, h]]),
         ];
 
         let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
         let mut vertices = Vec::with_capacity(24);
         let mut indices = Vec::with_capacity(36);
 
-        for (normal, corners) in faces {
+        for (normal, tangent, corners) in faces {
             let base = vertices.len() as u32;
             for (pos, uv) in corners.into_iter().zip(uvs) {
-                vertices.push(MeshVertex { position: pos, normal, uv });
+                vertices.push(MeshVertex { position: pos, normal, uv, tangent });
             }
             indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         }
@@ -127,7 +123,7 @@ impl CpuMesh {
 
         for i in 0..=stacks {
             let v = i as f32 / stacks as f32;
-            let phi = PI * v; // 0 (north pole +Y) .. PI (south pole -Y)
+            let phi = PI * v;
             let y = phi.cos();
             let sin_phi = phi.sin();
 
@@ -139,10 +135,12 @@ impl CpuMesh {
 
                 let normal = [x, y, z];
                 let position = [x * radius, y * radius, z * radius];
+                let tangent = [theta.cos(), 0.0, -theta.sin(), 1.0];
                 vertices.push(MeshVertex {
                     position,
                     normal,
                     uv: [u, v],
+                    tangent,
                 });
             }
         }
@@ -152,7 +150,6 @@ impl CpuMesh {
             for j in 0..sectors {
                 let k1 = i * row + j;
                 let k2 = k1 + row;
-                // CCW outside: (i, j) -> (i+1, j) -> (i+1, j+1) and (i, j) -> (i+1, j+1) -> (i, j+1)
                 indices.extend_from_slice(&[k1, k2, k2 + 1, k1, k2 + 1, k1 + 1]);
             }
         }
@@ -177,11 +174,13 @@ impl CpuMesh {
                 let ring_r = major_r + minor_r * cos_p;
                 let position = [ring_r * cos_t, minor_r * sin_p, -ring_r * sin_t];
                 let normal = [cos_p * cos_t, sin_p, -cos_p * sin_t];
+                let tangent = [-sin_t, 0.0, -cos_t, 1.0];
 
                 vertices.push(MeshVertex {
                     position,
                     normal,
                     uv: [u, v],
+                    tangent,
                 });
             }
         }
@@ -219,6 +218,7 @@ impl CpuMesh {
 
         let mut vertices = Vec::with_capacity(24);
         let mut indices = Vec::with_capacity(24);
+        let default_t = [1.0, 0.0, 0.0, 1.0];
 
         for tri in tris {
             let a = glam::Vec3::from_array(tri[0]);
@@ -226,9 +226,9 @@ impl CpuMesh {
             let c = glam::Vec3::from_array(tri[2]);
             let n = (b - a).cross(c - a).normalize_or_zero().to_array();
             let base = vertices.len() as u32;
-            vertices.push(MeshVertex { position: tri[0], normal: n, uv: [0.5, 0.0] });
-            vertices.push(MeshVertex { position: tri[1], normal: n, uv: [0.0, 1.0] });
-            vertices.push(MeshVertex { position: tri[2], normal: n, uv: [1.0, 1.0] });
+            vertices.push(MeshVertex { position: tri[0], normal: n, uv: [0.5, 0.0], tangent: default_t });
+            vertices.push(MeshVertex { position: tri[1], normal: n, uv: [0.0, 1.0], tangent: default_t });
+            vertices.push(MeshVertex { position: tri[2], normal: n, uv: [1.0, 1.0], tangent: default_t });
             indices.extend_from_slice(&[base, base + 1, base + 2]);
         }
 

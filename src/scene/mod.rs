@@ -1,6 +1,10 @@
 pub mod camera;
+pub mod culling;
+pub mod gltf_loader;
+pub mod hdr_loader;
 pub mod mesh;
 pub mod obj_loader;
+pub mod skinning;
 
 use std::fs;
 use std::path::Path;
@@ -11,8 +15,88 @@ use serde::{Deserialize, Serialize};
 
 use crate::scene::camera::Camera;
 use crate::scene::mesh::PrimitiveKind;
+use crate::scene::skinning::PoseConfig;
 
-/// Procedural 3D spatial surface texture pattern (works even on UV-less laser scans like Bunny!).
+/// Photographic CC0 Poly Haven HDRI environment maps under `assets/env/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum EnvironmentPreset {
+    #[default]
+    StudioSoftboxes,
+    RoyalEsplanade,
+    VeniceSunset,
+}
+
+impl EnvironmentPreset {
+    pub const ALL: [Self; 3] = [
+        Self::StudioSoftboxes,
+        Self::RoyalEsplanade,
+        Self::VeniceSunset,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StudioSoftboxes => "Photo Studio",
+            Self::RoyalEsplanade => "Royal Esplanade",
+            Self::VeniceSunset => "Venice Sunset",
+        }
+    }
+
+    pub fn hdr_file(self) -> &'static str {
+        match self {
+            Self::StudioSoftboxes => "studio_small_09_1k.hdr",
+            Self::RoyalEsplanade => "royal_esplanade_1k.hdr",
+            Self::VeniceSunset => "venice_sunset_1k.hdr",
+        }
+    }
+}
+
+/// Image-Based Lighting (IBL), Skybox & SSAO / Specular-AA configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnvironmentConfig {
+    pub preset: EnvironmentPreset,
+    pub intensity: f32,
+    pub rotation_deg: f32,
+    pub skybox_blur: f32,
+    pub show_skybox: bool,
+    #[serde(default = "default_true")]
+    pub ssao_enabled: bool,
+    #[serde(default = "default_ssao_radius")]
+    pub ssao_radius: f32,
+    #[serde(default = "default_ssao_strength")]
+    pub ssao_strength: f32,
+    #[serde(default = "default_spec_aa")]
+    pub specular_aa: f32,
+}
+
+fn default_ssao_radius() -> f32 {
+    0.45
+}
+
+fn default_ssao_strength() -> f32 {
+    1.55
+}
+
+fn default_spec_aa() -> f32 {
+    1.0
+}
+
+impl Default for EnvironmentConfig {
+    fn default() -> Self {
+        Self {
+            preset: EnvironmentPreset::StudioSoftboxes,
+            intensity: 1.20,
+            rotation_deg: 35.0,
+            skybox_blur: 0.32,
+            show_skybox: true,
+            ssao_enabled: true,
+            ssao_radius: 0.45,
+            ssao_strength: 1.55,
+            specular_aa: 1.0,
+        }
+    }
+}
+
+/// Procedural 3D spatial surface texture pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SurfacePattern {
     #[default]
@@ -54,34 +138,38 @@ impl SurfacePattern {
 pub enum DebugViewMode {
     #[default]
     LitPbr,
+    SsaoMask,
+    MirrorIbl,
     WorldNormals,
     ShadowFactor,
-    LinearDepth,
 }
 
 impl DebugViewMode {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::LitPbr,
+        Self::SsaoMask,
+        Self::MirrorIbl,
         Self::WorldNormals,
         Self::ShadowFactor,
-        Self::LinearDepth,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::LitPbr => "PBR Lit",
-            Self::WorldNormals => "Normals",
-            Self::ShadowFactor => "Shadows",
-            Self::LinearDepth => "Depth",
+            Self::LitPbr => "PBR",
+            Self::SsaoMask => "SSAO",
+            Self::MirrorIbl => "Refl",
+            Self::WorldNormals => "Norm",
+            Self::ShadowFactor => "Shad",
         }
     }
 
     pub fn shader_id(self) -> f32 {
         match self {
             Self::LitPbr => 0.0,
-            Self::WorldNormals => 1.0,
-            Self::ShadowFactor => 2.0,
-            Self::LinearDepth => 3.0,
+            Self::SsaoMask => 1.0,
+            Self::MirrorIbl => 2.0,
+            Self::WorldNormals => 3.0,
+            Self::ShadowFactor => 4.0,
         }
     }
 }
@@ -94,20 +182,16 @@ pub struct SceneObject {
     pub position: Vec3,
     pub rotation_deg: Vec3,
     pub scale: Vec3,
-    /// Linear-space RGB albedo (`[0.0..=1.0]`).
     pub base_color: [f32; 3],
-    /// Metallic factor (`0.0` = dielectric ceramic/plastic, `1.0` = pure metal).
     pub metallic: f32,
-    /// Surface microfacet roughness (`0.05` = mirror-smooth, `1.0` = matte).
     pub roughness: f32,
-    /// Self-emission multiplier (`0.0` = none).
+    /// Glossy dielectric glaze coat (`0.0` = bare, `1.0` = glazed porcelain / car lacquer).
+    #[serde(default)]
+    pub clearcoat: f32,
     pub emissive: f32,
-    /// Procedural 3D surface pattern (`Solid`, `Marble`, `Checkerboard`, `ContourBands`).
     #[serde(default)]
     pub pattern: SurfacePattern,
-    /// Renders procedural anti-aliased studio grid lines when true.
     pub is_ground_grid: bool,
-    /// Turntable Y-axis rotation speed in degrees/sec (`0.0` = static).
     pub auto_rotate_deg_per_sec: f32,
     pub visible: bool,
 }
@@ -124,7 +208,6 @@ impl SceneObject {
     }
 }
 
-/// Parameterized directional sun light with PCF soft shadow configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectionalLight {
     pub azimuth_deg: f32,
@@ -135,6 +218,8 @@ pub struct DirectionalLight {
     pub cast_shadows: bool,
     #[serde(default = "default_shadow_softness")]
     pub shadow_softness: f32,
+    #[serde(default = "default_shadow_extent")]
+    pub shadow_extent: f32,
 }
 
 fn default_true() -> bool {
@@ -145,6 +230,10 @@ fn default_shadow_softness() -> f32 {
     1.6
 }
 
+fn default_shadow_extent() -> f32 {
+    5.6
+}
+
 impl DirectionalLight {
     pub fn direction_to_sun(&self) -> Vec3 {
         let az = self.azimuth_deg.to_radians();
@@ -152,17 +241,189 @@ impl DirectionalLight {
         Vec3::new(el.cos() * az.sin(), el.sin(), el.cos() * az.cos()).normalize_or_zero()
     }
 
-    /// Computes orthographic Light-Space View-Projection matrix (`World -> Sun Clip [0..1]`).
     pub fn light_view_proj_matrix(&self, focus_center: Vec3) -> Mat4 {
         let dir = self.direction_to_sun();
-        let focus = Vec3::new(focus_center.x, 0.0, focus_center.z);
-        let light_eye = focus + dir * 12.0;
+        let ortho_half = self.shadow_extent.max(2.0);
+        let focus = if ortho_half > 10.0 {
+            Vec3::new(0.0, 2.0, 0.0)
+        } else {
+            Vec3::new(focus_center.x, 0.0, focus_center.z)
+        };
+        let dist = (ortho_half * 2.2).max(12.0);
+        let light_eye = focus + dir * dist;
         let up = if dir.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
         let light_view = Mat4::look_at_rh(light_eye, focus, up);
-        let ortho_half = 5.6;
-        let light_proj =
-            Mat4::orthographic_rh(-ortho_half, ortho_half, -ortho_half, ortho_half, 1.0, 26.0);
+        let light_proj = Mat4::orthographic_rh(
+            -ortho_half,
+            ortho_half,
+            -ortho_half,
+            ortho_half,
+            0.5,
+            dist * 2.4,
+        );
         light_proj * light_view
+    }
+}
+
+/// Dynamic omnidirectional point light (e.g. Sponza flickering fire braziers).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PointLight {
+    pub name: String,
+    pub position: Vec3,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub radius: f32,
+    pub flicker: bool,
+    pub enabled: bool,
+}
+
+/// Real-time HDR Post-Processing (Bloom + Exposure), Frustum Culling, and Hardware RT/PT toggles.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostProcessConfig {
+    pub frustum_culling: bool,
+    pub bloom_enabled: bool,
+    pub bloom_threshold: f32,
+    pub bloom_intensity: f32,
+    pub exposure: f32,
+    pub point_light_scale: f32,
+    /// Toggleable Hardware Ray-Traced Sun Shadows (`VK_KHR_ray_query`) in real-time raster mode.
+    #[serde(default)]
+    pub rt_shadows: bool,
+    /// Toggleable Hardware-Accelerated Progressive Monte Carlo Path Tracing (`pathtrace.comp`).
+    #[serde(default)]
+    pub path_tracing: bool,
+    /// Maximum ray bounce depth for Path Tracing (`1..=6`, default `4`).
+    #[serde(default = "default_pt_bounces")]
+    pub pt_max_bounces: u32,
+    /// Photographic lens vignette strength (`0.0 .. 1.0`).
+    #[serde(default = "default_vignette")]
+    pub vignette: f32,
+    /// Camera Depth-of-Field bokeh blur strength (`0.0 .. 1.0`).
+    #[serde(default)]
+    pub dof_strength: f32,
+}
+
+fn default_pt_bounces() -> u32 {
+    4
+}
+
+fn default_vignette() -> f32 {
+    0.25
+}
+
+impl Default for PostProcessConfig {
+    fn default() -> Self {
+        Self {
+            frustum_culling: true,
+            bloom_enabled: true,
+            bloom_threshold: 1.15,
+            bloom_intensity: 0.32,
+            exposure: 1.0,
+            point_light_scale: 1.0,
+            rt_shadows: true,
+            path_tracing: false,
+            pt_max_bounces: 4,
+            vignette: 0.25,
+            dof_strength: 0.0,
+        }
+    }
+}
+
+/// Selectable real-time rendering style (`Realistic PBR` | `Endfield Stylized` | `Genshin Cel/Toon`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ShadingStyle {
+    #[default]
+    RealisticPbr,
+    EndfieldStylized,
+    GenshinToon,
+}
+
+impl ShadingStyle {
+    pub const ALL: [Self; 3] = [
+        Self::RealisticPbr,
+        Self::EndfieldStylized,
+        Self::GenshinToon,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RealisticPbr => "Realistic PBR",
+            Self::EndfieldStylized => "Endfield Style",
+            Self::GenshinToon => "Genshin Toon",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::RealisticPbr => "PBR",
+            Self::EndfieldStylized => "Endfield",
+            Self::GenshinToon => "Genshin",
+        }
+    }
+
+    pub fn shader_id(self) -> f32 {
+        match self {
+            Self::RealisticPbr => 0.0,
+            Self::EndfieldStylized => 1.0,
+            Self::GenshinToon => 2.0,
+        }
+    }
+}
+
+/// Stylized NPR / Anime shading & Inverted-Hull comic outline configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StyleConfig {
+    pub shading_style: ShadingStyle,
+    pub outline_enabled: bool,
+    pub outline_width_px: f32,
+    pub outline_color: [f32; 3],
+    pub toon_threshold: f32,
+    pub toon_feather: f32,
+    pub shadow_tint: [f32; 3],
+    pub rim_strength: f32,
+}
+
+impl Default for StyleConfig {
+    fn default() -> Self {
+        Self {
+            shading_style: ShadingStyle::RealisticPbr,
+            outline_enabled: false,
+            outline_width_px: 1.6,
+            outline_color: [0.06, 0.04, 0.08],
+            toon_threshold: 0.48,
+            toon_feather: 0.06,
+            shadow_tint: [0.46, 0.50, 0.72],
+            rim_strength: 0.85,
+        }
+    }
+}
+
+impl StyleConfig {
+    pub fn apply_preset(&mut self, style: ShadingStyle) {
+        self.shading_style = style;
+        match style {
+            ShadingStyle::RealisticPbr => {
+                self.outline_enabled = false;
+            }
+            ShadingStyle::EndfieldStylized => {
+                self.outline_enabled = true;
+                self.outline_width_px = 0.9;
+                self.outline_color = [0.04, 0.05, 0.07];
+                self.toon_threshold = 0.44;
+                self.toon_feather = 0.22;
+                self.shadow_tint = [0.52, 0.58, 0.72];
+                self.rim_strength = 0.95;
+            }
+            ShadingStyle::GenshinToon => {
+                self.outline_enabled = true;
+                self.outline_width_px = 1.85;
+                self.outline_color = [0.08, 0.05, 0.09];
+                self.toon_threshold = 0.48;
+                self.toon_feather = 0.045;
+                self.shadow_tint = [0.56, 0.52, 0.76];
+                self.rim_strength = 1.15;
+            }
+        }
     }
 }
 
@@ -170,12 +431,24 @@ impl DirectionalLight {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneConfig {
     pub name: String,
+    #[serde(default)]
+    pub gltf_scene_path: Option<String>,
     pub clear_color_linear: [f32; 4],
     pub sky_ambient: [f32; 3],
     pub ground_ambient: [f32; 3],
     pub animate_scene: bool,
     #[serde(default)]
     pub debug_view: DebugViewMode,
+    #[serde(default)]
+    pub environment: EnvironmentConfig,
+    #[serde(default)]
+    pub post_process: PostProcessConfig,
+    #[serde(default)]
+    pub style: StyleConfig,
+    #[serde(default)]
+    pub pose: PoseConfig,
+    #[serde(default)]
+    pub point_lights: Vec<PointLight>,
     pub sun: DirectionalLight,
     pub camera: Camera,
     pub objects: Vec<SceneObject>,
@@ -183,39 +456,244 @@ pub struct SceneConfig {
 
 impl Default for SceneConfig {
     fn default() -> Self {
-        Self::preset_cg_hall_of_fame()
+        Self::preset_anime_character()
     }
 }
 
 impl SceneConfig {
-    /// Default showcase: Marble-veined Stanford Bunny, Copper Utah Teapot, and Floating Suzanne casting soft shadows!
-    pub fn preset_cg_hall_of_fame() -> Self {
+    /// M10 Anime Character Static Render Studio: loads an open-source `.vrm` / `.glb` anime character
+    /// with 1-click switching between `Genshin Toon`, `Endfield Style`, `Realistic PBR`, and `Path Tracing`!
+    pub fn preset_anime_character() -> Self {
+        let mut style = StyleConfig::default();
+        style.apply_preset(ShadingStyle::GenshinToon);
         Self {
-            name: String::from("M4 - Soft Shadows & Procedural Materials"),
+            name: String::from("M10 - Anime Character Studio (Genshin / Endfield / PBR)"),
+            gltf_scene_path: Some(String::from("character/anime_sample.vrm")),
+            clear_color_linear: [0.030, 0.038, 0.062, 1.0],
+            sky_ambient: [0.22, 0.28, 0.45],
+            ground_ambient: [0.08, 0.09, 0.12],
+            animate_scene: true,
+            debug_view: DebugViewMode::LitPbr,
+            environment: EnvironmentConfig {
+                preset: EnvironmentPreset::StudioSoftboxes,
+                intensity: 1.0,
+                rotation_deg: 20.0,
+                skybox_blur: 0.65,
+                show_skybox: false,
+                ssao_enabled: true,
+                ssao_radius: 0.28,
+                ssao_strength: 1.15,
+                specular_aa: 0.65,
+            },
+            post_process: PostProcessConfig {
+                frustum_culling: true,
+                bloom_enabled: true,
+                bloom_threshold: 1.25,
+                bloom_intensity: 0.24,
+                exposure: 1.05,
+                point_light_scale: 1.0,
+                rt_shadows: true,
+                path_tracing: false,
+                pt_max_bounces: 4,
+                vignette: 0.30,
+                dof_strength: 0.25,
+            },
+            style,
+            pose: PoseConfig::default(),
+            point_lights: vec![PointLight {
+                name: String::from("Studio Back Rim"),
+                position: Vec3::new(-1.4, 1.85, -1.6),
+                color: [0.75, 0.88, 1.0],
+                intensity: 6.5,
+                radius: 7.0,
+                flicker: false,
+                enabled: true,
+            }],
+            sun: DirectionalLight {
+                azimuth_deg: 32.0,
+                elevation_deg: 34.0,
+                color: [1.0, 0.96, 0.92],
+                intensity: 2.8,
+                cast_shadows: true,
+                shadow_softness: 1.5,
+                shadow_extent: 4.0,
+            },
+            camera: Camera::from_eye_and_target(
+                Vec3::new(0.45, 1.05, 2.75),
+                Vec3::new(0.28, 0.90, 0.0),
+                38.0,
+                false,
+            ),
+            objects: vec![SceneObject {
+                name: String::from("Anodized Studio Stage"),
+                primitive: PrimitiveKind::Plane,
+                position: Vec3::ZERO,
+                rotation_deg: Vec3::ZERO,
+                scale: Vec3::ONE,
+                base_color: [0.055, 0.065, 0.088],
+                metallic: 0.25,
+                roughness: 0.36,
+                clearcoat: 0.0,
+                emissive: 0.0,
+                pattern: SurfacePattern::Solid,
+                is_ground_grid: true,
+                auto_rotate_deg_per_sec: 0.0,
+                visible: true,
+            }],
+        }
+    }
+
+    /// M8 Architectural Showcase: Crytek Sponza Atrium + Frustum Culling + 4 Flickering Fire Braziers + HDR Bloom!
+    pub fn preset_sponza_atrium() -> Self {
+        Self {
+            name: String::from("M8 - Crytek Sponza Atrium (HDR Bloom + Point Lights + Culling)"),
+            gltf_scene_path: Some(String::from("sponza/Sponza.gltf")),
             clear_color_linear: [0.018, 0.024, 0.038, 1.0],
             sky_ambient: [0.17, 0.25, 0.42],
             ground_ambient: [0.05, 0.06, 0.09],
             animate_scene: true,
             debug_view: DebugViewMode::LitPbr,
+            environment: EnvironmentConfig {
+                preset: EnvironmentPreset::RoyalEsplanade,
+                intensity: 1.0,
+                rotation_deg: 25.0,
+                skybox_blur: 0.04,
+                show_skybox: true,
+                ssao_enabled: true,
+                ssao_radius: 0.65,
+                ssao_strength: 1.45,
+                specular_aa: 0.85,
+            },
+            post_process: PostProcessConfig::default(),
+            style: StyleConfig::default(),
+            pose: PoseConfig::default(),
+            point_lights: vec![
+                PointLight {
+                    name: String::from("Brazier NW"),
+                    position: Vec3::new(-6.2, 1.85, -1.78),
+                    color: [1.0, 0.46, 0.14],
+                    intensity: 16.0,
+                    radius: 8.5,
+                    flicker: true,
+                    enabled: true,
+                },
+                PointLight {
+                    name: String::from("Brazier SW"),
+                    position: Vec3::new(-6.2, 1.85, 1.78),
+                    color: [1.0, 0.44, 0.12],
+                    intensity: 16.0,
+                    radius: 8.5,
+                    flicker: true,
+                    enabled: true,
+                },
+                PointLight {
+                    name: String::from("Brazier NE"),
+                    position: Vec3::new(4.9, 1.85, -1.78),
+                    color: [1.0, 0.48, 0.15],
+                    intensity: 16.0,
+                    radius: 8.5,
+                    flicker: true,
+                    enabled: true,
+                },
+                PointLight {
+                    name: String::from("Brazier SE"),
+                    position: Vec3::new(4.9, 1.85, 1.78),
+                    color: [1.0, 0.45, 0.13],
+                    intensity: 16.0,
+                    radius: 8.5,
+                    flicker: true,
+                    enabled: true,
+                },
+            ],
+            sun: DirectionalLight {
+                azimuth_deg: 26.0,
+                elevation_deg: 64.0,
+                color: [1.0, 0.94, 0.84],
+                intensity: 4.6,
+                cast_shadows: true,
+                shadow_softness: 1.35,
+                shadow_extent: 17.5,
+            },
+            camera: Camera::from_eye_and_target(
+                Vec3::new(-9.0, 2.25, 0.35),
+                Vec3::new(1.5, 2.65, -0.25),
+                56.0,
+                true,
+            ),
+            objects: vec![SceneObject {
+                name: String::from("Courtyard Gold Bunny"),
+                primitive: PrimitiveKind::StanfordBunny,
+                position: Vec3::new(-1.8, 0.0, 0.0),
+                rotation_deg: Vec3::new(0.0, -75.0, 0.0),
+                scale: Vec3::splat(0.95),
+                base_color: [1.00, 0.76, 0.33],
+                metallic: 1.0,
+                roughness: 0.22,
+                clearcoat: 0.0,
+                emissive: 0.0,
+                pattern: SurfacePattern::Solid,
+                is_ground_grid: false,
+                auto_rotate_deg_per_sec: 14.0,
+                visible: true,
+            }],
+        }
+    }
+
+    /// Dramatic Dusk / Torchlight Sponza Atrium highlighting flickering firelight & HDR Bloom!
+    pub fn preset_sponza_torchlight() -> Self {
+        let mut cfg = Self::preset_sponza_atrium();
+        cfg.name = String::from("Sponza Dusk & Torchlight Braziers");
+        cfg.environment.preset = EnvironmentPreset::VeniceSunset;
+        cfg.environment.intensity = 0.42;
+        cfg.sun.intensity = 1.4;
+        cfg.sun.elevation_deg = 28.0;
+        cfg.sun.color = [1.0, 0.65, 0.38];
+        cfg.post_process.bloom_threshold = 0.95;
+        cfg.post_process.bloom_intensity = 0.45;
+        cfg.post_process.point_light_scale = 1.8;
+        for pl in &mut cfg.point_lights {
+            pl.intensity = 22.0;
+            pl.radius = 11.0;
+        }
+        cfg
+    }
+
+    /// Studio Showcase: Glazed Celadon Porcelain Stanford Bunny + 24K Gold Utah Teapot + Mirror Chrome Sphere!
+    pub fn preset_cg_hall_of_fame() -> Self {
+        Self {
+            name: String::from("M6 - SSAO, Specular Occlusion & Clearcoat Studio"),
+            gltf_scene_path: None,
+            clear_color_linear: [0.018, 0.024, 0.038, 1.0],
+            sky_ambient: [0.17, 0.25, 0.42],
+            ground_ambient: [0.05, 0.06, 0.09],
+            animate_scene: true,
+            debug_view: DebugViewMode::LitPbr,
+            environment: EnvironmentConfig::default(),
+            post_process: PostProcessConfig::default(),
+            style: StyleConfig::default(),
+            pose: PoseConfig::default(),
+            point_lights: Vec::new(),
             sun: DirectionalLight {
                 azimuth_deg: 42.0,
-                elevation_deg: 38.0,
+                elevation_deg: 42.0,
                 color: [1.0, 0.96, 0.90],
-                intensity: 4.0,
+                intensity: 2.2,
                 cast_shadows: true,
-                shadow_softness: 1.6,
+                shadow_softness: 1.8,
+                shadow_extent: 5.6,
             },
             camera: Camera::default(),
             objects: vec![
                 SceneObject {
-                    name: String::from("Studio Floor Grid"),
+                    name: String::from("Anodized Studio Stage"),
                     primitive: PrimitiveKind::Plane,
                     position: Vec3::ZERO,
                     rotation_deg: Vec3::ZERO,
                     scale: Vec3::ONE,
-                    base_color: [0.042, 0.052, 0.072],
-                    metallic: 0.05,
-                    roughness: 0.80,
+                    base_color: [0.050, 0.058, 0.075],
+                    metallic: 0.25,
+                    roughness: 0.38,
+                    clearcoat: 0.0,
                     emissive: 0.0,
                     pattern: SurfacePattern::Solid,
                     is_ground_grid: true,
@@ -223,30 +701,33 @@ impl SceneConfig {
                     visible: true,
                 },
                 SceneObject {
-                    name: String::from("Stanford Bunny (1994)"),
+                    name: String::from("Celadon Glazed Bunny"),
                     primitive: PrimitiveKind::StanfordBunny,
-                    position: Vec3::new(0.05, 0.0, 0.10),
+                    position: Vec3::new(-0.20, 0.0, 0.15),
                     rotation_deg: Vec3::new(0.0, 22.0, 0.0),
-                    scale: Vec3::splat(1.15),
-                    // Carved Carrara white-ivory marble sculpture!
-                    base_color: [0.90, 0.85, 0.78],
-                    metallic: 0.06,
-                    roughness: 0.18,
+                    scale: Vec3::splat(1.12),
+                    // Rich celadon jade ceramic body + 100% glossy clearcoat glaze layer on top!
+                    base_color: [0.30, 0.54, 0.44],
+                    metallic: 0.0,
+                    roughness: 0.45,
+                    clearcoat: 1.0,
                     emissive: 0.0,
-                    pattern: SurfacePattern::Marble,
+                    pattern: SurfacePattern::Solid,
                     is_ground_grid: false,
                     auto_rotate_deg_per_sec: 16.0,
                     visible: true,
                 },
                 SceneObject {
-                    name: String::from("Utah Teapot (1975)"),
+                    name: String::from("24K Gold Utah Teapot"),
                     primitive: PrimitiveKind::UtahTeapot,
-                    position: Vec3::new(-2.35, 0.0, 0.65),
+                    position: Vec3::new(-2.40, 0.0, 0.55),
                     rotation_deg: Vec3::new(0.0, 24.0, 0.0),
-                    scale: Vec3::splat(1.12),
-                    base_color: [0.95, 0.50, 0.28],
-                    metallic: 0.88,
-                    roughness: 0.20,
+                    scale: Vec3::splat(1.10),
+                    // Smooth Bezier teapot shines as 24K Satin-Polished Gold!
+                    base_color: [1.00, 0.76, 0.33],
+                    metallic: 1.0,
+                    roughness: 0.14,
+                    clearcoat: 0.0,
                     emissive: 0.0,
                     pattern: SurfacePattern::Solid,
                     is_ground_grid: false,
@@ -254,14 +735,32 @@ impl SceneConfig {
                     visible: true,
                 },
                 SceneObject {
-                    name: String::from("Suzanne (Blender)"),
-                    primitive: PrimitiveKind::Suzanne,
-                    position: Vec3::new(1.95, 0.35, -0.25),
-                    rotation_deg: Vec3::new(-12.0, -24.0, 0.0),
-                    scale: Vec3::ONE,
-                    base_color: [0.14, 0.68, 0.92],
-                    metallic: 0.25,
-                    roughness: 0.16,
+                    name: String::from("Satin Gold Bunny"),
+                    primitive: PrimitiveKind::StanfordBunny,
+                    position: Vec3::new(1.35, 0.0, -0.45),
+                    rotation_deg: Vec3::new(0.0, -26.0, 0.0),
+                    scale: Vec3::splat(0.94),
+                    // Solid cast satin gold (`roughness = 0.26` + SSAO + Specular AA!)
+                    base_color: [0.98, 0.74, 0.34],
+                    metallic: 1.0,
+                    roughness: 0.26,
+                    clearcoat: 0.0,
+                    emissive: 0.0,
+                    pattern: SurfacePattern::Solid,
+                    is_ground_grid: false,
+                    auto_rotate_deg_per_sec: -12.0,
+                    visible: true,
+                },
+                SceneObject {
+                    name: String::from("Mirror Chrome Probe"),
+                    primitive: PrimitiveKind::Sphere,
+                    position: Vec3::new(1.30, 0.52, 1.10),
+                    rotation_deg: Vec3::ZERO,
+                    scale: Vec3::splat(0.80),
+                    base_color: [0.92, 0.93, 0.95],
+                    metallic: 1.0,
+                    roughness: 0.04,
+                    clearcoat: 0.0,
                     emissive: 0.0,
                     pattern: SurfacePattern::Solid,
                     is_ground_grid: false,
@@ -275,17 +774,20 @@ impl SceneConfig {
     pub fn preset_armadillo_and_spot() -> Self {
         let mut cfg = Self::preset_cg_hall_of_fame();
         cfg.name = String::from("Stanford Armadillo & Spot Cow");
+        cfg.environment.preset = EnvironmentPreset::RoyalEsplanade;
+        cfg.environment.skybox_blur = 0.30;
         cfg.objects = vec![
             cfg.objects[0].clone(),
             SceneObject {
-                name: String::from("Stanford Armadillo (100k tris)"),
+                name: String::from("Satin Bronze Armadillo"),
                 primitive: PrimitiveKind::Armadillo,
                 position: Vec3::new(-0.15, 0.0, 0.0),
                 rotation_deg: Vec3::new(0.0, 165.0, 0.0),
                 scale: Vec3::splat(1.12),
-                base_color: [0.92, 0.72, 0.26],
-                metallic: 0.85,
-                roughness: 0.24,
+                base_color: [0.92, 0.70, 0.36],
+                metallic: 1.0,
+                roughness: 0.28,
+                clearcoat: 0.0,
                 emissive: 0.0,
                 pattern: SurfacePattern::Solid,
                 is_ground_grid: false,
@@ -293,14 +795,15 @@ impl SceneConfig {
                 visible: true,
             },
             SceneObject {
-                name: String::from("Spot the Cow (CMU)"),
+                name: String::from("Glazed Spot Cow"),
                 primitive: PrimitiveKind::SpotCow,
                 position: Vec3::new(-2.05, 0.0, 0.45),
                 rotation_deg: Vec3::new(0.0, 145.0, 0.0),
                 scale: Vec3::ONE,
                 base_color: [0.92, 0.42, 0.48],
-                metallic: 0.08,
-                roughness: 0.22,
+                metallic: 0.0,
+                roughness: 0.32,
+                clearcoat: 0.85,
                 emissive: 0.0,
                 pattern: SurfacePattern::Checkerboard,
                 is_ground_grid: false,
@@ -308,14 +811,15 @@ impl SceneConfig {
                 visible: true,
             },
             SceneObject {
-                name: String::from("Jade Bunny"),
+                name: String::from("Carved Marble Bunny"),
                 primitive: PrimitiveKind::StanfordBunny,
                 position: Vec3::new(1.85, 0.0, -0.15),
                 rotation_deg: Vec3::new(0.0, -25.0, 0.0),
                 scale: Vec3::splat(0.95),
-                base_color: [0.12, 0.78, 0.48],
-                metallic: 0.18,
-                roughness: 0.15,
+                base_color: [0.92, 0.90, 0.86],
+                metallic: 0.0,
+                roughness: 0.22,
+                clearcoat: 0.75,
                 emissive: 0.0,
                 pattern: SurfacePattern::Marble,
                 is_ground_grid: false,
@@ -326,72 +830,49 @@ impl SceneConfig {
         cfg
     }
 
-    pub fn preset_geometric_primitives() -> Self {
+    pub fn preset_pbr_metal_roughness_spheres() -> Self {
         let mut cfg = Self::preset_cg_hall_of_fame();
-        cfg.name = String::from("M3 Geometric Primitives");
-        cfg.objects = vec![
-            cfg.objects[0].clone(),
-            SceneObject {
-                name: String::from("Brushed Gold Torus"),
-                primitive: PrimitiveKind::Torus,
-                position: Vec3::new(0.0, 1.18, 0.0),
-                rotation_deg: Vec3::new(58.0, 22.0, 14.0),
-                scale: Vec3::splat(1.18),
-                base_color: [0.98, 0.72, 0.24],
-                metallic: 0.92,
-                roughness: 0.20,
-                emissive: 0.0,
-                pattern: SurfacePattern::Solid,
-                is_ground_grid: false,
-                auto_rotate_deg_per_sec: 26.0,
-                visible: true,
-            },
-            SceneObject {
-                name: String::from("Ruby Core Crystal"),
-                primitive: PrimitiveKind::Octahedron,
-                position: Vec3::new(0.0, 1.18, 0.0),
-                rotation_deg: Vec3::new(12.0, 35.0, 0.0),
-                scale: Vec3::splat(0.56),
-                base_color: [0.95, 0.14, 0.38],
-                metallic: 0.30,
-                roughness: 0.16,
-                emissive: 0.18,
-                pattern: SurfacePattern::Solid,
-                is_ground_grid: false,
-                auto_rotate_deg_per_sec: -42.0,
-                visible: true,
-            },
-            SceneObject {
-                name: String::from("Cobalt Ceramic Sphere"),
+        cfg.name = String::from("PBR Metal Roughness Calibration Rack");
+        cfg.environment.preset = EnvironmentPreset::StudioSoftboxes;
+        cfg.environment.skybox_blur = 0.22;
+        let mut objs = vec![cfg.objects[0].clone()];
+        for i in 0..5 {
+            let rough = 0.05 + (i as f32) * 0.22;
+            let x = -2.4 + (i as f32) * 1.2;
+            objs.push(SceneObject {
+                name: format!("Gold Sphere (Rough {:.2})", rough),
                 primitive: PrimitiveKind::Sphere,
-                position: Vec3::new(-1.95, 0.65, 0.45),
+                position: Vec3::new(x, 0.65, 0.55),
                 rotation_deg: Vec3::ZERO,
-                scale: Vec3::ONE,
-                base_color: [0.10, 0.48, 0.96],
-                metallic: 0.12,
-                roughness: 0.12,
+                scale: Vec3::splat(0.78),
+                base_color: [1.00, 0.76, 0.33],
+                metallic: 1.0,
+                roughness: rough,
+                clearcoat: 0.0,
                 emissive: 0.0,
-                pattern: SurfacePattern::Checkerboard,
+                pattern: SurfacePattern::Solid,
                 is_ground_grid: false,
                 auto_rotate_deg_per_sec: 0.0,
                 visible: true,
-            },
-            SceneObject {
-                name: String::from("Emerald Monolith"),
-                primitive: PrimitiveKind::Cube,
-                position: Vec3::new(1.90, 0.62, -0.30),
-                rotation_deg: Vec3::new(0.0, -28.0, 0.0),
-                scale: Vec3::new(1.10, 1.24, 1.10),
-                base_color: [0.10, 0.76, 0.46],
-                metallic: 0.28,
-                roughness: 0.26,
+            });
+            objs.push(SceneObject {
+                name: format!("Chrome Sphere (Rough {:.2})", rough),
+                primitive: PrimitiveKind::Sphere,
+                position: Vec3::new(x, 0.65, -0.85),
+                rotation_deg: Vec3::ZERO,
+                scale: Vec3::splat(0.78),
+                base_color: [0.92, 0.93, 0.95],
+                metallic: 1.0,
+                roughness: rough,
+                clearcoat: 0.0,
                 emissive: 0.0,
-                pattern: SurfacePattern::Marble,
+                pattern: SurfacePattern::Solid,
                 is_ground_grid: false,
-                auto_rotate_deg_per_sec: -14.0,
+                auto_rotate_deg_per_sec: 0.0,
                 visible: true,
-            },
-        ];
+            });
+        }
+        cfg.objects = objs;
         cfg
     }
 

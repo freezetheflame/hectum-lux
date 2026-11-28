@@ -9,7 +9,38 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::renderer::depth::DepthTarget;
 
-/// Frame-global camera, sun shadow matrix, and studio lighting uniform block via BDA (`224` bytes).
+/// GPU-side Bindless glTF 2.0 PBR material entry accessed via BDA (`48` bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GpuMaterial {
+    pub base_color_factor: [f32; 4],
+    /// `x = metallic_factor, y = roughness_factor, z = alpha_cutoff, w = normal_scale`.
+    pub mr_ao_emissive: [f32; 4],
+    /// `x = albedo, y = normal, z = metallic_roughness, w = occlusion` (`u32::MAX` = none).
+    pub tex_indices: [u32; 4],
+}
+
+// SAFETY: `GpuMaterial` is `#[repr(C)]` containing solely `f32`/`u32` arrays (`48` bytes, zero padding).
+unsafe impl Zeroable for GpuMaterial {}
+// SAFETY: All bit patterns are valid for `f32`/`u32` arrays with zero padding.
+unsafe impl Pod for GpuMaterial {}
+
+pub const MAX_POINT_LIGHTS: usize = 8;
+
+/// Dynamic omnidirectional point light entry (`32` bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpuPointLight {
+    pub pos_radius: [f32; 4],
+    pub color_intensity: [f32; 4],
+}
+
+// SAFETY: `GpuPointLight` is `#[repr(C)]` containing solely `f32` arrays (`32` bytes, zero padding).
+unsafe impl Zeroable for GpuPointLight {}
+// SAFETY: All bit patterns are valid for `f32` arrays.
+unsafe impl Pod for GpuPointLight {}
+
+/// Frame-global camera, sun shadow matrix, IBL lighting, Bindless material BDA, point lights, and NPR style (`576` bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct SceneGpuData {
@@ -21,14 +52,25 @@ pub struct SceneGpuData {
     pub sky_ambient: [f32; 4],
     pub ground_ambient: [f32; 4],
     pub render_params: [f32; 4],
+    pub ibl_params: [f32; 4],
+    pub screen_params: [f32; 4],
+    pub materials_addr: vk::DeviceAddress,
+    pub _pad_materials: u64,
+    pub point_lights: [GpuPointLight; MAX_POINT_LIGHTS],
+    /// `x = shading_style, y = toon_threshold, z = toon_feather, w = rim_strength`.
+    pub style_params: [f32; 4],
+    /// `rgb = shadow_tint, w = outline_width_px`.
+    pub shadow_tint_outline: [f32; 4],
+    /// `rgb = outline_color, w = outline_enabled`.
+    pub outline_color_pad: [f32; 4],
 }
 
-// SAFETY: `SceneGpuData` is `#[repr(C)]` containing solely `f32` arrays (`224` bytes, zero padding).
+// SAFETY: `SceneGpuData` is `#[repr(C)]` containing solely `f32` arrays, `u64`s, and `GpuPointLight`s (`576` bytes, zero padding).
 unsafe impl Zeroable for SceneGpuData {}
-// SAFETY: All bit patterns are valid for `f32` arrays with zero padding.
+// SAFETY: All bit patterns are valid for `f32`/`u64` with zero padding.
 unsafe impl Pod for SceneGpuData {}
 
-/// Per-object draw packet sent via `vkCmdPushConstants` (`112` bytes <= 128-byte Vulkan minimum).
+/// Per-object draw packet sent via `vkCmdPushConstants` (`128` bytes = universal Vulkan minimum).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct MeshPushConstants {
@@ -37,6 +79,7 @@ pub struct MeshPushConstants {
     pub model: [[f32; 4]; 4],
     pub base_color_metallic: [f32; 4],
     pub material_params: [f32; 4],
+    pub clearcoat_params: [f32; 4],
 }
 
 // SAFETY: `MeshPushConstants` is `#[repr(C)]`: two `u64`s (`16`B) + 24 `f32`s (`96`B) = `112` bytes, zero padding.
@@ -51,11 +94,18 @@ pub struct GraphicsPipeline {
 }
 
 impl GraphicsPipeline {
-    /// Compiles the 3D lit mesh pipeline (`mesh3d.vert.spv` + `mesh3d.frag.spv`) binding `shadow_set_layout`.
+    /// Compiles the 3D lit mesh pipeline binding Set 0 (Shadow), Set 1 (IBL), Set 2 (SSAO),
+    /// Set 3 (Bindless), and Set 4 (Hardware Ray Tracing TLAS).
+    #[allow(clippy::too_many_arguments)]
     pub fn new_mesh3d(
         device: &ash::Device,
         color_attachment_format: vk::Format,
         shadow_set_layout: vk::DescriptorSetLayout,
+        ibl_set_layout: vk::DescriptorSetLayout,
+        ssao_set_layout: vk::DescriptorSetLayout,
+        bindless_set_layout: vk::DescriptorSetLayout,
+        rt_set_layout: vk::DescriptorSetLayout,
+        cull_mode: vk::CullModeFlags,
     ) -> Result<Self> {
         let vert_module = load_shader_module(device, "mesh3d.vert.spv")?;
         let frag_module = match load_shader_module(device, "mesh3d.frag.spv") {
@@ -73,6 +123,11 @@ impl GraphicsPipeline {
             frag_module,
             color_attachment_format,
             shadow_set_layout,
+            ibl_set_layout,
+            ssao_set_layout,
+            bindless_set_layout,
+            rt_set_layout,
+            cull_mode,
         );
 
         // SAFETY: `VkShaderModule`s are no longer needed once `VkPipeline` compilation finishes.
@@ -84,12 +139,61 @@ impl GraphicsPipeline {
         build_res
     }
 
+    /// Compiles the Inverted-Hull Comic Outline pipeline (`CullModeFlags::FRONT`, clip-space normal extrusion).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_outline(
+        device: &ash::Device,
+        color_attachment_format: vk::Format,
+        shadow_set_layout: vk::DescriptorSetLayout,
+        ibl_set_layout: vk::DescriptorSetLayout,
+        ssao_set_layout: vk::DescriptorSetLayout,
+        bindless_set_layout: vk::DescriptorSetLayout,
+        rt_set_layout: vk::DescriptorSetLayout,
+    ) -> Result<Self> {
+        let vert_module = load_shader_module(device, "outline.vert.spv")?;
+        let frag_module = match load_shader_module(device, "outline.frag.spv") {
+            Ok(module) => module,
+            Err(err) => {
+                // SAFETY: Clean up vertex module on error.
+                unsafe { device.destroy_shader_module(vert_module, None) };
+                return Err(err);
+            }
+        };
+
+        let build_res = Self::build_mesh3d_pipeline(
+            device,
+            vert_module,
+            frag_module,
+            color_attachment_format,
+            shadow_set_layout,
+            ibl_set_layout,
+            ssao_set_layout,
+            bindless_set_layout,
+            rt_set_layout,
+            vk::CullModeFlags::FRONT,
+        );
+
+        // SAFETY: Shader modules are no longer needed once `VkPipeline` compilation finishes.
+        unsafe {
+            device.destroy_shader_module(frag_module, None);
+            device.destroy_shader_module(vert_module, None);
+        }
+
+        build_res
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn build_mesh3d_pipeline(
         device: &ash::Device,
         vert_module: vk::ShaderModule,
         frag_module: vk::ShaderModule,
         color_attachment_format: vk::Format,
         shadow_set_layout: vk::DescriptorSetLayout,
+        ibl_set_layout: vk::DescriptorSetLayout,
+        ssao_set_layout: vk::DescriptorSetLayout,
+        bindless_set_layout: vk::DescriptorSetLayout,
+        rt_set_layout: vk::DescriptorSetLayout,
+        cull_mode: vk::CullModeFlags,
     ) -> Result<Self> {
         let push_constant_range = vk::PushConstantRange {
             stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
@@ -97,8 +201,15 @@ impl GraphicsPipeline {
             size: std::mem::size_of::<MeshPushConstants>() as u32,
         };
 
+        let set_layouts = [
+            shadow_set_layout,
+            ibl_set_layout,
+            ssao_set_layout,
+            bindless_set_layout,
+            rt_set_layout,
+        ];
         let layout_info = vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(std::slice::from_ref(&shadow_set_layout))
+            .set_layouts(&set_layouts)
             .push_constant_ranges(std::slice::from_ref(&push_constant_range));
 
         // SAFETY: `device` and `layout_info` are valid.
@@ -133,7 +244,7 @@ impl GraphicsPipeline {
             .rasterizer_discard_enable(false)
             .polygon_mode(vk::PolygonMode::FILL)
             .line_width(1.0)
-            .cull_mode(vk::CullModeFlags::BACK)
+            .cull_mode(cull_mode)
             .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
             .depth_bias_enable(false);
 

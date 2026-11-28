@@ -1,0 +1,416 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const float PI = 3.14159265359;
+const uint NO_TEXTURE = 0xFFFFFFFFu;
+
+// Set 0: Hardware TLAS + Progressive RGBA32F Accumulator + HDR Output
+layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
+layout(set = 0, binding = 1, rgba32f) uniform image2D u_accum_image;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D u_hdr_out;
+
+// Set 1: HDRI Environment Map (shared with IblSystem)
+layout(set = 1, binding = 1) uniform samplerCube u_prefiltered_env;
+
+// Set 2: Bindless glTF Texture Array (shared with BindlessTexturePool)
+layout(set = 2, binding = 0) uniform sampler2D u_bindless_textures[];
+
+struct MeshVertex {
+    vec3 position;
+    vec3 normal;
+    vec2 uv;
+    vec4 tangent;
+};
+
+struct GpuMaterial {
+    vec4 base_color_factor;
+    vec4 mr_ao_emissive; // x = metallic, y = roughness, z = alpha_cutoff, w = normal_scale
+    uvec4 tex_indices;   // x = albedo, y = normal, z = metallic_roughness, w = occlusion
+};
+
+struct GpuPointLight {
+    vec4 pos_radius;
+    vec4 color_intensity;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer VertexBuffer {
+    MeshVertex vertices[];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer IndexBuffer {
+    uint indices[];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer MaterialBuffer {
+    GpuMaterial materials[];
+};
+
+struct GpuRtInstance {
+    VertexBuffer vertex_buffer;
+    IndexBuffer index_buffer;
+    vec4 base_color_metallic;
+    vec4 material_params;  // x = roughness, y = is_grid, z = emissive, w = gltf_mat_idx
+    vec4 clearcoat_params; // x = clearcoat, y = clearcoat_roughness, z = 0, w = 0
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RtInstanceBuffer {
+    GpuRtInstance items[];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer SceneDataBuffer {
+    mat4 view_proj;
+    mat4 light_view_proj;
+    vec4 camera_pos;
+    vec4 sun_dir_intensity;
+    vec4 sun_color;
+    vec4 sky_ambient;
+    vec4 ground_ambient;
+    vec4 render_params; // x = shadow_softness, y = shadows_enabled, z = debug_mode, w = env_intensity
+    vec4 ibl_params;    // x = env_rotation_rad, y = skybox_blur_lod, z = show_skybox, w = specular_aa
+    vec4 screen_params; // x = inv_screen_w, y = inv_screen_h, z = point_light_count, w = rt_shadows_enabled
+    MaterialBuffer materials;
+    uvec2 _pad_materials;
+    GpuPointLight point_lights[8];
+};
+
+layout(push_constant, scalar) uniform PtPushConstants {
+    SceneDataBuffer scene;
+    RtInstanceBuffer instances;
+    mat4 inv_view_proj;
+    vec4 pt_params; // x = accum_frame_idx, y = max_bounces, z = sun_angular_radius, w = unused
+} pcs;
+
+// Fast PCG32 hash RNG for uncorrelated Monte Carlo sampling
+uint pcg_hash(inout uint state) {
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rand01(inout uint rng) {
+    return float(pcg_hash(rng)) / 4294967296.0;
+}
+
+vec3 rotate_y(vec3 v, float angle) {
+    float s = sin(angle);
+    float c = cos(angle);
+    return vec3(c * v.x + s * v.z, v.y, -s * v.x + c * v.z);
+}
+
+void build_onb(vec3 n, out vec3 t, out vec3 b) {
+    vec3 up = abs(n.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    t = normalize(cross(up, n));
+    b = cross(n, t);
+}
+
+vec3 sample_cosine_hemisphere(vec3 n, inout uint rng) {
+    float u1 = rand01(rng);
+    float u2 = rand01(rng);
+    float r = sqrt(u1);
+    float phi = 2.0 * PI * u2;
+    vec3 t, b;
+    build_onb(n, t, b);
+    return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(1.0 - u1, 0.0)));
+}
+
+vec3 sample_ggx_half_vector(vec3 n, float roughness, inout uint rng) {
+    float a = max(roughness * roughness, 0.002);
+    float u1 = rand01(rng);
+    float u2 = rand01(rng);
+    float phi = 2.0 * PI * u1;
+    float cos_theta = sqrt((1.0 - u2) / (1.0 + (a * a - 1.0) * u2));
+    float sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
+    vec3 t, b;
+    build_onb(n, t, b);
+    return normalize(t * (sin_theta * cos(phi)) + b * (sin_theta * sin(phi)) + n * cos_theta);
+}
+
+vec3 sample_cone(vec3 dir, float radius, inout uint rng) {
+    float u1 = rand01(rng);
+    float u2 = rand01(rng);
+    float r = radius * sqrt(u1);
+    float phi = 2.0 * PI * u2;
+    vec3 t, b;
+    build_onb(dir, t, b);
+    return normalize(dir + t * (r * cos(phi)) + b * (r * sin(phi)));
+}
+
+float distribution_ggx(vec3 N, vec3 H, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float ndoth = max(dot(N, H), 0.0);
+    float denom = (ndoth * ndoth) * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denom * denom, 1e-6);
+}
+
+float geometry_schlick_ggx(float ndotv, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    return ndotv / max(ndotv * (1.0 - k) + k, 1e-6);
+}
+
+vec3 fresnel_schlick(float cos_theta, vec3 F0) {
+    return F0 + (1.0 - F0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+// Alpha-test helper for non-opaque glTF foliage/ivy during hardware Ray Query traversal
+bool passes_alpha_test(rayQueryEXT rq) {
+    int inst_id = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+    GpuRtInstance inst = pcs.instances.items[inst_id];
+    int mat_idx = int(inst.material_params.w);
+    if (mat_idx < 0) {
+        return true;
+    }
+    GpuMaterial mat = pcs.scene.materials.materials[mat_idx];
+    float cutoff = mat.mr_ao_emissive.z;
+    if (cutoff <= 0.0 || mat.tex_indices.x == NO_TEXTURE) {
+        return true;
+    }
+    int prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+    uint i0 = inst.index_buffer.indices[prim_id * 3 + 0];
+    uint i1 = inst.index_buffer.indices[prim_id * 3 + 1];
+    uint i2 = inst.index_buffer.indices[prim_id * 3 + 2];
+    vec2 uv0 = inst.vertex_buffer.vertices[i0].uv;
+    vec2 uv1 = inst.vertex_buffer.vertices[i1].uv;
+    vec2 uv2 = inst.vertex_buffer.vertices[i2].uv;
+    vec2 uv = uv0 * (1.0 - bary.x - bary.y) + uv1 * bary.x + uv2 * bary.y;
+    float alpha = textureLod(u_bindless_textures[nonuniformEXT(mat.tex_indices.x)], uv, 0.0).a * mat.base_color_factor.a;
+    return alpha >= cutoff;
+}
+
+bool trace_shadow_ray(vec3 origin, vec3 dir, float max_dist) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq,
+        u_tlas,
+        gl_RayFlagsTerminateOnFirstHitEXT,
+        0xFF,
+        origin,
+        0.002,
+        dir,
+        max_dist
+    );
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            if (passes_alpha_test(rq)) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+    return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+void main() {
+    ivec2 dst_size = imageSize(u_hdr_out);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= dst_size.x || gid.y >= dst_size.y) {
+        return;
+    }
+
+    uint frame_idx = uint(pcs.pt_params.x + 0.5);
+    int max_bounces = clamp(int(pcs.pt_params.y + 0.5), 1, 6);
+    uint rng = uint(gid.x) * 1973u + uint(gid.y) * 9277u + frame_idx * 26699u + 911u;
+    pcg_hash(rng);
+
+    // Sub-pixel jitter for progressive anti-aliasing
+    vec2 jitter = vec2(rand01(rng), rand01(rng));
+    vec2 uv = (vec2(gid) + jitter) / vec2(dst_size);
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+
+    vec4 p_near = pcs.inv_view_proj * vec4(ndc, 0.0, 1.0);
+    vec4 p_far = pcs.inv_view_proj * vec4(ndc, 1.0, 1.0);
+    vec3 ro = p_near.xyz / p_near.w;
+    vec3 rd = normalize(p_far.xyz / p_far.w - ro);
+
+    float env_rot = pcs.scene.ibl_params.x;
+    float env_intensity = pcs.scene.render_params.w;
+    vec3 sun_dir = normalize(pcs.scene.sun_dir_intensity.xyz);
+    vec3 sun_radiance = pcs.scene.sun_color.rgb * pcs.scene.sun_dir_intensity.w;
+    int light_count = clamp(int(pcs.scene.screen_params.z + 0.5), 0, 8);
+
+    vec3 radiance = vec3(0.0);
+    vec3 throughput = vec3(1.0);
+
+    for (int bounce = 0; bounce < max_bounces; ++bounce) {
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsNoneEXT, 0xFF, ro, 0.002, rd, 250.0);
+        while (rayQueryProceedEXT(rq)) {
+            if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                if (passes_alpha_test(rq)) {
+                    rayQueryConfirmIntersectionEXT(rq);
+                }
+            }
+        }
+
+        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+            vec3 sky_dir = rotate_y(rd, env_rot);
+            float lod = (bounce == 0) ? pcs.scene.ibl_params.y : 1.0;
+            vec3 sky = textureLod(u_prefiltered_env, sky_dir, lod).rgb * env_intensity;
+            radiance += throughput * sky;
+            break;
+        }
+
+        float hit_t = rayQueryGetIntersectionTEXT(rq, true);
+        int inst_id = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        int prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        mat4x3 obj_to_world = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+
+        GpuRtInstance inst = pcs.instances.items[inst_id];
+        uint i0 = inst.index_buffer.indices[prim_id * 3 + 0];
+        uint i1 = inst.index_buffer.indices[prim_id * 3 + 1];
+        uint i2 = inst.index_buffer.indices[prim_id * 3 + 2];
+
+        MeshVertex v0 = inst.vertex_buffer.vertices[i0];
+        MeshVertex v1 = inst.vertex_buffer.vertices[i1];
+        MeshVertex v2 = inst.vertex_buffer.vertices[i2];
+
+        float w0 = 1.0 - bary.x - bary.y;
+        vec3 local_n = normalize(v0.normal * w0 + v1.normal * bary.x + v2.normal * bary.y);
+        vec2 hit_uv = v0.uv * w0 + v1.uv * bary.x + v2.uv * bary.y;
+        vec4 local_t = vec4(
+            normalize(v0.tangent.xyz * w0 + v1.tangent.xyz * bary.x + v2.tangent.xyz * bary.y),
+            v0.tangent.w
+        );
+
+        vec3 hit_pos = ro + rd * hit_t;
+        mat3 rot_scale = mat3(obj_to_world);
+        vec3 N = normalize(rot_scale * local_n);
+        if (dot(N, rd) > 0.0) {
+            N = -N;
+        }
+        vec3 V = -rd;
+
+        vec3 albedo = inst.base_color_metallic.rgb;
+        float metallic = clamp(inst.base_color_metallic.a, 0.0, 1.0);
+        float roughness = clamp(inst.material_params.x, 0.04, 1.0);
+        float emissive = inst.material_params.z;
+        int mat_idx = int(inst.material_params.w);
+
+        if (mat_idx >= 0) {
+            GpuMaterial mat = pcs.scene.materials.materials[mat_idx];
+            vec4 base_s = mat.base_color_factor;
+            if (mat.tex_indices.x != NO_TEXTURE) {
+                base_s *= textureLod(u_bindless_textures[nonuniformEXT(mat.tex_indices.x)], hit_uv, 0.0);
+            }
+            albedo = base_s.rgb;
+            metallic = mat.mr_ao_emissive.x;
+            roughness = mat.mr_ao_emissive.y;
+            if (mat.tex_indices.z != NO_TEXTURE) {
+                vec4 mr = textureLod(u_bindless_textures[nonuniformEXT(mat.tex_indices.z)], hit_uv, 0.0);
+                roughness *= mr.g;
+                metallic *= mr.b;
+            }
+            metallic = clamp(metallic, 0.0, 1.0);
+            roughness = clamp(roughness, 0.05, 1.0);
+
+            if (mat.tex_indices.y != NO_TEXTURE) {
+                vec3 map_n = textureLod(u_bindless_textures[nonuniformEXT(mat.tex_indices.y)], hit_uv, 0.0).xyz * 2.0 - 1.0;
+                vec3 wt = normalize(rot_scale * local_t.xyz);
+                vec3 T = wt - N * dot(N, wt);
+                float t2 = dot(T, T);
+                if (t2 > 1e-6) {
+                    T *= inversesqrt(t2);
+                    vec3 B = cross(N, T) * local_t.w;
+                    N = normalize(T * map_n.x + B * map_n.y + N * map_n.z);
+                }
+            }
+            emissive = 0.0;
+        }
+
+        radiance += throughput * albedo * emissive;
+
+        vec3 F0 = mix(vec3(0.04), albedo, metallic);
+        float ndotv = max(dot(N, V), 1e-3);
+
+        // Next-Event Estimation: Direct Sun with Soft Physical Disc Shadow Ray!
+        vec3 jittered_sun = sample_cone(sun_dir, pcs.pt_params.z, rng);
+        float ndotl = max(dot(N, jittered_sun), 0.0);
+        if (ndotl > 0.0 && pcs.scene.sun_dir_intensity.w > 0.001) {
+            if (!trace_shadow_ray(hit_pos + N * 0.003, jittered_sun, 200.0)) {
+                vec3 H = normalize(V + jittered_sun);
+                float NDF = distribution_ggx(N, H, roughness);
+                float G = geometry_schlick_ggx(ndotv, roughness) * geometry_schlick_ggx(ndotl, roughness);
+                vec3 F = fresnel_schlick(max(dot(V, H), 0.0), F0);
+                vec3 spec = (NDF * G * F) / max(4.0 * ndotv * ndotl, 1e-4);
+                vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+                radiance += throughput * (kD * albedo / PI + spec) * sun_radiance * ndotl;
+            }
+        }
+
+        // Direct Point Lights (Sponza Braziers) with real hardware RT shadow rays!
+        if (bounce < 2) {
+            for (int li = 0; li < light_count; ++li) {
+                GpuPointLight pl = pcs.scene.point_lights[li];
+                vec3 to_l = pl.pos_radius.xyz - hit_pos;
+                float dist = length(to_l);
+                float radius = max(pl.pos_radius.w, 0.1);
+                if (dist < radius) {
+                    vec3 Lp = to_l / max(dist, 1e-4);
+                    float ndotl_p = max(dot(N, Lp), 0.0);
+                    if (ndotl_p > 0.0 && !trace_shadow_ray(hit_pos + N * 0.003, Lp, dist - 0.05)) {
+                        float r_ratio = dist / radius;
+                        float r2 = r_ratio * r_ratio;
+                        float window = clamp(1.0 - r2 * r2, 0.0, 1.0);
+                        float atten = (window * window) / (dist * dist + 0.35);
+                        vec3 Hp = normalize(V + Lp);
+                        float NDF_p = distribution_ggx(N, Hp, roughness);
+                        float G_p = geometry_schlick_ggx(ndotv, roughness) * geometry_schlick_ggx(ndotl_p, roughness);
+                        vec3 F_p = fresnel_schlick(max(dot(V, Hp), 0.0), F0);
+                        vec3 spec_p = (NDF_p * G_p * F_p) / max(4.0 * ndotv * ndotl_p, 1e-4);
+                        vec3 kD_p = (vec3(1.0) - F_p) * (1.0 - metallic);
+                        radiance += throughput * (kD_p * albedo / PI + spec_p) * (pl.color_intensity.rgb * pl.color_intensity.w * atten) * ndotl_p;
+                    }
+                }
+            }
+        }
+
+        // Indirect GI Bounce: Importance-sampled GGX Specular vs Cosine-Weighted Diffuse
+        vec3 F_view = fresnel_schlick(ndotv, F0);
+        float p_spec = clamp(mix(max(F_view.r, max(F_view.g, F_view.b)), 1.0, metallic), 0.05, 0.95);
+
+        vec3 next_dir;
+        if (rand01(rng) < p_spec) {
+            vec3 H = sample_ggx_half_vector(N, roughness, rng);
+            next_dir = reflect(-V, H);
+            if (dot(N, next_dir) <= 0.0) {
+                break;
+            }
+            float vdoth = max(dot(V, H), 1e-3);
+            vec3 F_b = fresnel_schlick(vdoth, F0);
+            throughput *= F_b / p_spec;
+        } else {
+            next_dir = sample_cosine_hemisphere(N, rng);
+            vec3 kD_b = (vec3(1.0) - F_view) * (1.0 - metallic);
+            throughput *= (kD_b * albedo) / (1.0 - p_spec);
+        }
+
+        // Russian Roulette termination after bounce 2
+        if (bounce >= 2) {
+            float p_survive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.95);
+            if (rand01(rng) > p_survive) {
+                break;
+            }
+            throughput /= p_survive;
+        }
+
+        ro = hit_pos + N * 0.003;
+        rd = next_dir;
+    }
+
+    // Firefly suppression keeps progressive accumulation smooth without biasing normal energy
+    radiance = min(max(radiance, vec3(0.0)), vec3(18.0));
+
+    vec3 prev = (frame_idx > 0u) ? imageLoad(u_accum_image, gid).rgb : vec3(0.0);
+    vec3 accum = prev + radiance;
+    imageStore(u_accum_image, gid, vec4(accum, 1.0));
+
+    vec3 avg_hdr = accum / float(frame_idx + 1u);
+    imageStore(u_hdr_out, gid, vec4(avg_hdr, 1.0));
+}

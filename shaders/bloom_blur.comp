@@ -1,0 +1,33 @@
+#version 460
+#extension GL_EXT_scalar_block_layout : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_src;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_dst;
+
+layout(push_constant, scalar) uniform BloomBlurPush {
+    vec4 dir_step; // xy = blur_axis * (1.0 / tex_size), zw = unused
+} pcs;
+
+const float WEIGHTS[5] = float[](0.22702703, 0.19459459, 0.12162162, 0.05405405, 0.01621622);
+
+void main() {
+    ivec2 dst_size = imageSize(u_dst);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= dst_size.x || gid.y >= dst_size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(dst_size);
+    vec2 step_uv = pcs.dir_step.xy;
+
+    vec3 sum = textureLod(u_src, uv, 0.0).rgb * WEIGHTS[0];
+    for (int i = 1; i < 5; ++i) {
+        vec2 off = step_uv * float(i);
+        sum += textureLod(u_src, uv + off, 0.0).rgb * WEIGHTS[i];
+        sum += textureLod(u_src, uv - off, 0.0).rgb * WEIGHTS[i];
+    }
+
+    imageStore(u_dst, gid, vec4(sum, 1.0));
+}

@@ -22,6 +22,22 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false)]
     pub no_ui: bool,
 
+    /// Start immediately in Hardware Progressive Path Tracing mode (requires RT GPU).
+    #[arg(long, default_value_t = false)]
+    pub pathtrace: bool,
+
+    /// Optional shading style override: `pbr`, `endfield`, or `genshin`.
+    #[arg(long)]
+    pub style: Option<String>,
+
+    /// Optional path to a `.vrm`, `.glb`, or `.gltf` character/scene model to load directly.
+    #[arg(long)]
+    pub character: Option<String>,
+
+    /// Optional character pose preset: `relaxed`, `operator`, `wave`, `combat`, or `tpose`.
+    #[arg(long)]
+    pub pose: Option<String>,
+
     /// Initial window width in physical pixels (slightly wider for 3D + studio inspector).
     #[arg(long, default_value_t = 1440)]
     pub width: u32,

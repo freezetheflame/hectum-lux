@@ -164,6 +164,7 @@ pub fn load_obj_normalized(file_name: &str, target_max_extent: f32) -> Result<Cp
                 position: pos.to_array(),
                 normal: n.normalize_or(Vec3::Y).to_array(),
                 uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             })
             .collect();
 
@@ -202,6 +203,7 @@ pub fn load_obj_normalized(file_name: &str, target_max_extent: f32) -> Result<Cp
                 position: pos.to_array(),
                 normal: norm.to_array(),
                 uv: uv.to_array(),
+                tangent: [1.0, 0.0, 0.0, 1.0],
             });
             unique_map.insert(corner, new_idx);
             indices.push(new_idx);

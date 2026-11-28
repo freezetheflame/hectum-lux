@@ -1,0 +1,46 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_depth_tex;
+layout(set = 0, binding = 1) uniform sampler2D u_raw_ao;
+layout(r8, set = 0, binding = 2) uniform writeonly image2D u_blurred_ao;
+
+void main() {
+    ivec2 size = imageSize(u_blurred_ao);
+    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    if (pix.x >= size.x || pix.y >= size.y) {
+        return;
+    }
+
+    vec2 inv_size = 1.0 / vec2(size);
+    vec2 center_uv = (vec2(pix) + 0.5) * inv_size;
+    float center_d = textureLod(u_depth_tex, center_uv, 0.0).r;
+
+    if (center_d >= 0.9999) {
+        imageStore(u_blurred_ao, pix, vec4(1.0));
+        return;
+    }
+
+    // 5x5 Edge-preserving bilateral filter weighted by spatial Gaussian & depth similarity!
+    float total_ao = 0.0;
+    float total_w = 0.0;
+
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            vec2 sample_uv = center_uv + vec2(float(dx), float(dy)) * inv_size;
+            float sample_d = textureLod(u_depth_tex, sample_uv, 0.0).r;
+            float sample_ao = textureLod(u_raw_ao, sample_uv, 0.0).r;
+
+            float spatial_w = exp(-float(dx * dx + dy * dy) * 0.28);
+            float depth_diff = abs(sample_d - center_d) * 320.0;
+            float depth_w = exp(-depth_diff * depth_diff);
+
+            float w = spatial_w * depth_w;
+            total_ao += sample_ao * w;
+            total_w += w;
+        }
+    }
+
+    imageStore(u_blurred_ao, pix, vec4(total_ao / max(total_w, 1e-4)));
+}

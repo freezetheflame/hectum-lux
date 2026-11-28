@@ -2,18 +2,26 @@ pub mod buffer;
 pub mod context;
 pub mod depth;
 pub mod frame;
+pub mod ibl;
 pub mod pipeline;
+pub mod postprocess;
+pub mod raytracing;
 pub mod screenshot;
 pub mod shadow;
+pub mod ssao;
 pub mod swapchain;
+pub mod textures;
 pub mod ui;
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::mem::ManuallyDrop;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
 use ash::vk;
+use glam::{Mat4, Vec3};
 use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
@@ -23,15 +31,24 @@ use crate::renderer::buffer::GpuBuffer;
 use crate::renderer::context::VulkanContext;
 use crate::renderer::depth::DepthTarget;
 use crate::renderer::frame::{FrameSync, MAX_FRAMES_IN_FLIGHT};
-use crate::renderer::pipeline::{GraphicsPipeline, MeshPushConstants, SceneGpuData};
+use crate::renderer::ibl::{IblSystem, SkyboxPushConstants};
+use crate::renderer::pipeline::{
+    GpuMaterial, GpuPointLight, GraphicsPipeline, MAX_POINT_LIGHTS, MeshPushConstants, SceneGpuData,
+};
+use crate::renderer::postprocess::PostProcessSystem;
+use crate::renderer::raytracing::{GpuBlas, GpuRtInstance, RayTracingSystem, RtInstanceInput};
 use crate::renderer::screenshot::PendingScreenshot;
 use crate::renderer::shadow::{ShadowPushConstants, ShadowSystem};
+use crate::renderer::ssao::{SsaoPushConstants, SsaoSystem};
 use crate::renderer::swapchain::SwapchainState;
+use crate::renderer::textures::BindlessTexturePool;
 use crate::renderer::ui::EguiRenderer;
 use crate::scene::SceneConfig;
-use crate::scene::mesh::{CpuMesh, PrimitiveKind};
+use crate::scene::culling::{Aabb, Frustum};
+use crate::scene::gltf_loader::load_gltf_scene;
+use crate::scene::mesh::{CpuMesh, MeshVertex, PrimitiveKind};
+use crate::scene::skinning::{SkeletonData, VertexSkinWeights, apply_linear_blend_skinning};
 
-/// Structured domain errors for renderer validation and initialization.
 #[derive(Debug, Error)]
 pub enum RendererError {
     #[error(
@@ -41,24 +58,53 @@ pub enum RendererError {
     ValidationFailure { count: usize },
 }
 
-/// Device-local indexed 3D mesh uploaded to GDDR6X VRAM.
 struct GpuMesh {
     vertex_buffer: GpuBuffer,
     vertex_addr: vk::DeviceAddress,
     index_buffer: GpuBuffer,
+    index_addr: vk::DeviceAddress,
     index_count: u32,
+    blas: Option<GpuBlas>,
 }
 
-/// UI payload prepared for a single frame.
+struct GpuGltfPrimitive {
+    mesh: GpuMesh,
+    transform: Mat4,
+    world_aabb: Aabb,
+    material_index: u32,
+    opaque: bool,
+    rest_vertices: Option<Vec<MeshVertex>>,
+    skin_index: Option<usize>,
+    skin_weights: Option<Vec<VertexSkinWeights>>,
+}
+
+struct GpuGltfScene {
+    source_path: String,
+    primitives: Vec<GpuGltfPrimitive>,
+    materials_buffer: GpuBuffer,
+    materials_addr: vk::DeviceAddress,
+    skeleton: Option<SkeletonData>,
+    last_pose_hash: u64,
+    total_triangles: u32,
+}
+
 pub struct UiFramePayload<'a> {
     pub textures_delta: &'a egui::TexturesDelta,
     pub clipped_primitives: &'a [egui::ClippedPrimitive],
     pub pixels_per_point: f32,
 }
 
-/// High-level safe Vulkan 1.3 3D + Shadow + UI renderer owning all GPU subsystems in order.
+/// High-level safe Vulkan 1.3 3D + Hardware Ray Tracing / Path Tracing + Bindless glTF + HDR Bloom + IBL + SSAO + UI renderer.
 pub struct Renderer {
     mesh_pipeline: GraphicsPipeline,
+    gltf_pipeline: GraphicsPipeline,
+    outline_pipeline: GraphicsPipeline,
+    rt: RayTracingSystem,
+    postprocess: PostProcessSystem,
+    textures: BindlessTexturePool,
+    gltf_scene: Option<GpuGltfScene>,
+    ssao: SsaoSystem,
+    ibl: IblSystem,
     shadow: ShadowSystem,
     egui_renderer: EguiRenderer,
     meshes: HashMap<PrimitiveKind, GpuMesh>,
@@ -70,6 +116,9 @@ pub struct Renderer {
     ctx: VulkanContext,
     framebuffer_resized: bool,
     rendered_frames: u64,
+    last_cull_stats: Option<(u32, u32)>,
+    last_tlas_hash: u64,
+    last_pt_state_hash: u64,
 }
 
 impl Renderer {
@@ -103,7 +152,14 @@ impl Renderer {
             frame_sync: FrameSync,
             scene_buffers: Vec<GpuBuffer>,
             shadow: ShadowSystem,
+            ibl: IblSystem,
+            ssao: SsaoSystem,
+            textures: BindlessTexturePool,
+            postprocess: PostProcessSystem,
+            rt: RayTracingSystem,
             mesh_pipeline: GraphicsPipeline,
+            gltf_pipeline: GraphicsPipeline,
+            outline_pipeline: GraphicsPipeline,
             egui_renderer: EguiRenderer,
         }
 
@@ -127,10 +183,58 @@ impl Renderer {
             }
 
             let shadow = ShadowSystem::new(&ctx.device, &mut allocator)?;
+            let ibl = IblSystem::new(&ctx, &mut allocator, PostProcessSystem::HDR_FORMAT)?;
+            let ssao = SsaoSystem::new(
+                &ctx.device,
+                &mut allocator,
+                swapchain.extent,
+                depth.view,
+                shadow.pipeline_layout,
+            )?;
+            let textures = BindlessTexturePool::new(&ctx.device)?;
+            let postprocess = PostProcessSystem::new(
+                &ctx.device,
+                &mut allocator,
+                swapchain.extent,
+                swapchain.format,
+                depth.view,
+            )?;
+            let rt = RayTracingSystem::new(
+                &ctx,
+                &mut allocator,
+                swapchain.extent,
+                postprocess.hdr_view(),
+                ibl.runtime_dsl,
+                textures.descriptor_set_layout,
+            )?;
             let mesh_pipeline = GraphicsPipeline::new_mesh3d(
                 &ctx.device,
-                swapchain.format,
+                PostProcessSystem::HDR_FORMAT,
                 shadow.descriptor_set_layout,
+                ibl.runtime_dsl,
+                ssao.runtime_dsl,
+                textures.descriptor_set_layout,
+                rt.rt_set_layout,
+                vk::CullModeFlags::BACK,
+            )?;
+            let gltf_pipeline = GraphicsPipeline::new_mesh3d(
+                &ctx.device,
+                PostProcessSystem::HDR_FORMAT,
+                shadow.descriptor_set_layout,
+                ibl.runtime_dsl,
+                ssao.runtime_dsl,
+                textures.descriptor_set_layout,
+                rt.rt_set_layout,
+                vk::CullModeFlags::NONE,
+            )?;
+            let outline_pipeline = GraphicsPipeline::new_outline(
+                &ctx.device,
+                PostProcessSystem::HDR_FORMAT,
+                shadow.descriptor_set_layout,
+                ibl.runtime_dsl,
+                ssao.runtime_dsl,
+                textures.descriptor_set_layout,
+                rt.rt_set_layout,
             )?;
             let egui_renderer = EguiRenderer::new(&ctx, &mut allocator, swapchain.format)?;
 
@@ -140,7 +244,14 @@ impl Renderer {
                 frame_sync,
                 scene_buffers,
                 shadow,
+                ibl,
+                ssao,
+                textures,
+                postprocess,
+                rt,
                 mesh_pipeline,
+                gltf_pipeline,
+                outline_pipeline,
                 egui_renderer,
             })
         })();
@@ -148,6 +259,14 @@ impl Renderer {
         match init_result {
             Ok(sub) => Ok(Self {
                 mesh_pipeline: sub.mesh_pipeline,
+                gltf_pipeline: sub.gltf_pipeline,
+                outline_pipeline: sub.outline_pipeline,
+                rt: sub.rt,
+                postprocess: sub.postprocess,
+                textures: sub.textures,
+                gltf_scene: None,
+                ssao: sub.ssao,
+                ibl: sub.ibl,
                 shadow: sub.shadow,
                 egui_renderer: sub.egui_renderer,
                 meshes: HashMap::new(),
@@ -159,6 +278,9 @@ impl Renderer {
                 ctx,
                 framebuffer_resized: false,
                 rendered_frames: 0,
+                last_cull_stats: None,
+                last_tlas_hash: 0,
+                last_pt_state_hash: 0,
             }),
             Err(err) => {
                 // SAFETY: Initialization aborted; clean up device and instance.
@@ -185,19 +307,307 @@ impl Renderer {
         self.rendered_frames
     }
 
-    /// Counts active triangles in the current visible scene for HUD telemetry.
+    pub fn cull_stats(&self) -> Option<(u32, u32)> {
+        self.last_cull_stats
+    }
+
+    pub fn pathtrace_samples(&self) -> u32 {
+        self.rt.accum_frame_count
+    }
+
+    pub fn has_active_skeleton(&self, scene: &SceneConfig) -> bool {
+        self.active_gltf_scene(scene)
+            .is_some_and(|g| g.skeleton.is_some())
+    }
+
+    fn active_gltf_scene(&self, scene: &SceneConfig) -> Option<&GpuGltfScene> {
+        let path = scene.gltf_scene_path.as_deref()?;
+        self.gltf_scene.as_ref().filter(|g| g.source_path == path)
+    }
+
     pub fn active_triangle_count(&self, scene: &SceneConfig) -> u32 {
-        scene
+        let studio_tris: u32 = scene
             .objects
             .iter()
             .filter(|o| o.visible)
             .filter_map(|o| self.meshes.get(&o.primitive))
             .map(|m| m.index_count / 3)
-            .sum()
+            .sum();
+        let gltf_tris = self
+            .active_gltf_scene(scene)
+            .map_or(0, |g| g.total_triangles);
+        studio_tris + gltf_tris
     }
 
-    /// Lazily loads & uploads any requested `PrimitiveKind` mesh to GDDR6X VRAM on first use.
+    fn ensure_gltf_scene_loaded(&mut self, scene: &SceneConfig) -> Result<()> {
+        let Some(ref path) = scene.gltf_scene_path else {
+            return Ok(());
+        };
+        if self
+            .gltf_scene
+            .as_ref()
+            .is_some_and(|g| g.source_path == *path)
+        {
+            return Ok(());
+        }
+
+        // SAFETY: Wait idle before releasing any previously uploaded glTF scene.
+        unsafe {
+            self.ctx.device.device_wait_idle()?;
+        }
+        if let Some(mut old) = self.gltf_scene.take() {
+            // SAFETY: GPU is idle.
+            unsafe {
+                old.materials_buffer
+                    .destroy(&self.ctx.device, &mut self.allocator);
+                for mut p in old.primitives.drain(..) {
+                    if let Some(mut blas) = p.mesh.blas.take() {
+                        blas.destroy(&self.ctx, &mut self.allocator);
+                    }
+                    p.mesh
+                        .vertex_buffer
+                        .destroy(&self.ctx.device, &mut self.allocator);
+                    p.mesh
+                        .index_buffer
+                        .destroy(&self.ctx.device, &mut self.allocator);
+                }
+            }
+        }
+
+        let loaded = load_gltf_scene(path)?;
+        let mut gpu_tex_ids = Vec::with_capacity(loaded.textures.len());
+        for tex in &loaded.textures {
+            let slot = self.textures.upload_rgba8(
+                &self.ctx,
+                &mut self.allocator,
+                &tex.name,
+                tex.width,
+                tex.height,
+                &tex.rgba,
+                tex.srgb,
+            )?;
+            gpu_tex_ids.push(slot);
+        }
+
+        let map_tex = |opt: Option<usize>| -> u32 {
+            opt.and_then(|i| gpu_tex_ids.get(i).copied())
+                .unwrap_or(BindlessTexturePool::NO_TEXTURE)
+        };
+
+        let gpu_materials: Vec<GpuMaterial> = loaded
+            .materials
+            .iter()
+            .map(|m| GpuMaterial {
+                base_color_factor: m.base_color_factor,
+                mr_ao_emissive: [m.metallic_factor, m.roughness_factor, m.alpha_cutoff, 1.0],
+                tex_indices: [
+                    map_tex(m.albedo_tex),
+                    map_tex(m.normal_tex),
+                    map_tex(m.metallic_roughness_tex),
+                    map_tex(m.occlusion_tex),
+                ],
+            })
+            .collect();
+
+        let materials_buffer = GpuBuffer::new_device_local_from_slice(
+            &self.ctx,
+            &mut self.allocator,
+            "gltf_materials_bda",
+            &gpu_materials,
+            vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        )?;
+        let materials_addr = materials_buffer.device_address()?;
+
+        let rt_buf_flags = if self.ctx.ray_tracing_supported {
+            vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+        } else {
+            vk::BufferUsageFlags::empty()
+        };
+
+        let mut primitives = Vec::with_capacity(loaded.primitives.len());
+        for (idx, prim) in loaded.primitives.into_iter().enumerate() {
+            let vertex_count = prim.mesh.vertices.len() as u32;
+            let is_skinned = prim.skin_index.is_some() && prim.skin_weights.is_some();
+            let vertex_buffer = if is_skinned {
+                let mut vb = GpuBuffer::new(
+                    &self.ctx.device,
+                    &mut self.allocator,
+                    &format!("gltf_skinned_vb_{idx}"),
+                    std::mem::size_of_val(prim.mesh.vertices.as_slice()) as vk::DeviceSize,
+                    vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | rt_buf_flags,
+                    MemoryLocation::CpuToGpu,
+                )?;
+                vb.write_slice(&prim.mesh.vertices)?;
+                vb
+            } else {
+                GpuBuffer::new_device_local_from_slice(
+                    &self.ctx,
+                    &mut self.allocator,
+                    &format!("gltf_vb_{idx}"),
+                    &prim.mesh.vertices,
+                    vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | rt_buf_flags,
+                )?
+            };
+            let vertex_addr = vertex_buffer.device_address()?;
+            let index_buffer = GpuBuffer::new_device_local_from_slice(
+                &self.ctx,
+                &mut self.allocator,
+                &format!("gltf_ib_{idx}"),
+                &prim.mesh.indices,
+                vk::BufferUsageFlags::INDEX_BUFFER | rt_buf_flags,
+            )?;
+            let index_addr = if self.ctx.ray_tracing_supported {
+                index_buffer.device_address()?
+            } else {
+                0
+            };
+            let index_count = prim.mesh.indices.len() as u32;
+            let opaque = loaded
+                .materials
+                .get(prim.material_index)
+                .is_none_or(|m| m.alpha_cutoff <= 0.0);
+            let blas = if self.ctx.ray_tracing_supported && index_count >= 3 {
+                Some(GpuBlas::build(
+                    &self.ctx,
+                    &mut self.allocator,
+                    &format!("gltf_{idx}"),
+                    vertex_addr,
+                    vertex_count,
+                    index_addr,
+                    index_count / 3,
+                    opaque,
+                )?)
+            } else {
+                None
+            };
+            primitives.push(GpuGltfPrimitive {
+                mesh: GpuMesh {
+                    vertex_buffer,
+                    vertex_addr,
+                    index_buffer,
+                    index_addr,
+                    index_count,
+                    blas,
+                },
+                transform: prim.transform,
+                world_aabb: prim.world_aabb,
+                material_index: prim.material_index as u32,
+                opaque,
+                rest_vertices: if is_skinned {
+                    Some(prim.mesh.vertices)
+                } else {
+                    None
+                },
+                skin_index: prim.skin_index,
+                skin_weights: prim.skin_weights,
+            });
+        }
+
+        log::info!(
+            "Uploaded glTF '{}' to GPU ({} textures in Bindless Set 3, {} materials via BDA, {} meshes)",
+            path,
+            gpu_tex_ids.len(),
+            gpu_materials.len(),
+            primitives.len()
+        );
+
+        self.gltf_scene = Some(GpuGltfScene {
+            source_path: path.clone(),
+            primitives,
+            materials_buffer,
+            materials_addr,
+            skeleton: loaded.skeleton,
+            last_pose_hash: 0,
+            total_triangles: loaded.total_triangles,
+        });
+        Ok(())
+    }
+
+    fn ensure_gltf_pose_updated(&mut self, scene: &SceneConfig) -> Result<()> {
+        let Some(ref path) = scene.gltf_scene_path else {
+            return Ok(());
+        };
+        let Some(gltf) = self.gltf_scene.as_mut() else {
+            return Ok(());
+        };
+        if gltf.source_path != *path {
+            return Ok(());
+        }
+        let Some(ref skeleton) = gltf.skeleton else {
+            return Ok(());
+        };
+
+        let mut hasher = DefaultHasher::new();
+        scene.pose.preset.hash(&mut hasher);
+        scene.pose.head_yaw_deg.to_bits().hash(&mut hasher);
+        scene.pose.head_pitch_deg.to_bits().hash(&mut hasher);
+        scene.pose.arm_relax_deg.to_bits().hash(&mut hasher);
+        scene.pose.torso_twist_deg.to_bits().hash(&mut hasher);
+        let pose_hash = hasher.finish();
+
+        if gltf.last_pose_hash == pose_hash {
+            return Ok(());
+        }
+
+        // SAFETY: Wait for GPU idle before rewriting skinned vertex buffers & rebuilding BLASes.
+        unsafe {
+            self.ctx.device.device_wait_idle()?;
+        }
+
+        let joint_palettes = skeleton.evaluate_skin_matrices(&scene.pose);
+        let mut skinned_scratch = Vec::new();
+
+        for (idx, prim) in gltf.primitives.iter_mut().enumerate() {
+            let (Some(rest), Some(skin_idx), Some(weights)) = (
+                prim.rest_vertices.as_deref(),
+                prim.skin_index,
+                prim.skin_weights.as_deref(),
+            ) else {
+                continue;
+            };
+            let Some(joints) = joint_palettes.get(skin_idx) else {
+                continue;
+            };
+
+            apply_linear_blend_skinning(rest, weights, joints, &mut skinned_scratch);
+            prim.mesh.vertex_buffer.write_slice(&skinned_scratch)?;
+            prim.world_aabb = Aabb::from_points(
+                skinned_scratch
+                    .iter()
+                    .map(|v| Vec3::from_array(v.position)),
+            );
+
+            if self.ctx.ray_tracing_supported && prim.mesh.index_count >= 3 {
+                if let Some(mut old_blas) = prim.mesh.blas.take() {
+                    // SAFETY: GPU is idle.
+                    unsafe { old_blas.destroy(&self.ctx, &mut self.allocator) };
+                }
+                prim.mesh.blas = Some(GpuBlas::build(
+                    &self.ctx,
+                    &mut self.allocator,
+                    &format!("gltf_posed_{idx}"),
+                    prim.mesh.vertex_addr,
+                    skinned_scratch.len() as u32,
+                    prim.mesh.index_addr,
+                    prim.mesh.index_count / 3,
+                    prim.opaque,
+                )?);
+            }
+        }
+
+        gltf.last_pose_hash = pose_hash;
+        self.last_tlas_hash = 0; // Force TLAS rebuild so RT Shadows & Path Tracing see the new pose!
+        Ok(())
+    }
+
     fn ensure_scene_meshes_uploaded(&mut self, scene: &SceneConfig) -> Result<()> {
+        let rt_buf_flags = if self.ctx.ray_tracing_supported {
+            vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+        } else {
+            vk::BufferUsageFlags::empty()
+        };
         for obj in scene.objects.iter().filter(|o| o.visible) {
             if self.meshes.contains_key(&obj.primitive) {
                 continue;
@@ -205,12 +615,13 @@ impl Renderer {
             let kind = obj.primitive;
             let cpu_mesh = CpuMesh::generate(kind)?;
             let label = kind.label();
+            let vertex_count = cpu_mesh.vertices.len() as u32;
             let vertex_buffer = GpuBuffer::new_device_local_from_slice(
                 &self.ctx,
                 &mut self.allocator,
                 &format!("mesh_vb_{label}"),
                 &cpu_mesh.vertices,
-                vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | rt_buf_flags,
             )?;
             let vertex_addr = vertex_buffer.device_address()?;
             let index_buffer = GpuBuffer::new_device_local_from_slice(
@@ -218,28 +629,139 @@ impl Renderer {
                 &mut self.allocator,
                 &format!("mesh_ib_{label}"),
                 &cpu_mesh.indices,
-                vk::BufferUsageFlags::INDEX_BUFFER,
+                vk::BufferUsageFlags::INDEX_BUFFER | rt_buf_flags,
             )?;
+            let index_addr = if self.ctx.ray_tracing_supported {
+                index_buffer.device_address()?
+            } else {
+                0
+            };
             let index_count = cpu_mesh.indices.len() as u32;
+            let blas = if self.ctx.ray_tracing_supported && index_count >= 3 {
+                Some(GpuBlas::build(
+                    &self.ctx,
+                    &mut self.allocator,
+                    label,
+                    vertex_addr,
+                    vertex_count,
+                    index_addr,
+                    index_count / 3,
+                    true,
+                )?)
+            } else {
+                None
+            };
             self.meshes.insert(
                 kind,
                 GpuMesh {
                     vertex_buffer,
                     vertex_addr,
                     index_buffer,
+                    index_addr,
                     index_count,
+                    blas,
                 },
             );
         }
         Ok(())
     }
 
-    /// Renders Pass 0 (Shadow Map) -> Pass 1 (3D Lit Scene) -> Pass 2 (`egui` Studio UI).
+    fn ensure_tlas_up_to_date(&mut self, scene: &SceneConfig) -> Result<()> {
+        if !self.ctx.ray_tracing_supported {
+            return Ok(());
+        }
+
+        let mut hasher = DefaultHasher::new();
+        scene.gltf_scene_path.hash(&mut hasher);
+        for obj in scene.objects.iter().filter(|o| o.visible) {
+            (obj.primitive as u32).hash(&mut hasher);
+            for f in obj.model_matrix().to_cols_array() {
+                f.to_bits().hash(&mut hasher);
+            }
+            for f in obj.base_color {
+                f.to_bits().hash(&mut hasher);
+            }
+            obj.metallic.to_bits().hash(&mut hasher);
+            obj.roughness.to_bits().hash(&mut hasher);
+            obj.emissive.to_bits().hash(&mut hasher);
+        }
+        let tlas_hash = hasher.finish();
+
+        if self.rt.has_tlas() && tlas_hash == self.last_tlas_hash {
+            return Ok(());
+        }
+
+        let mut inputs = Vec::new();
+        for obj in scene.objects.iter().filter(|o| o.visible) {
+            let Some(gpu_mesh) = self.meshes.get(&obj.primitive) else {
+                continue;
+            };
+            let Some(ref blas) = gpu_mesh.blas else {
+                continue;
+            };
+            inputs.push(RtInstanceInput {
+                blas_addr: blas.device_address,
+                transform: obj.model_matrix(),
+                opaque: true,
+                gpu_instance: GpuRtInstance {
+                    vertex_addr: gpu_mesh.vertex_addr,
+                    index_addr: gpu_mesh.index_addr,
+                    base_color_metallic: [
+                        obj.base_color[0],
+                        obj.base_color[1],
+                        obj.base_color[2],
+                        obj.metallic,
+                    ],
+                    material_params: [
+                        obj.roughness,
+                        if obj.is_ground_grid { 1.0 } else { 0.0 },
+                        obj.emissive,
+                        -1.0,
+                    ],
+                    clearcoat_params: [obj.clearcoat, 0.06, 0.0, 0.0],
+                },
+            });
+        }
+
+        if let Some(gltf) = self.active_gltf_scene(scene) {
+            for prim in &gltf.primitives {
+                let Some(ref blas) = prim.mesh.blas else {
+                    continue;
+                };
+                inputs.push(RtInstanceInput {
+                    blas_addr: blas.device_address,
+                    transform: prim.transform,
+                    opaque: prim.opaque,
+                    gpu_instance: GpuRtInstance {
+                        vertex_addr: prim.mesh.vertex_addr,
+                        index_addr: prim.mesh.index_addr,
+                        base_color_metallic: [1.0, 1.0, 1.0, 0.0],
+                        material_params: [0.6, 0.0, 0.0, prim.material_index as f32],
+                        clearcoat_params: [0.0, 0.06, 0.0, 0.0],
+                    },
+                });
+            }
+        }
+
+        if !inputs.is_empty() {
+            self.rt
+                .rebuild_tlas(&self.ctx, &mut self.allocator, &inputs)?;
+            self.last_tlas_hash = tlas_hash;
+        }
+        Ok(())
+    }
+
+    /// Executes:
+    /// 1. Pass 0A: Sun Shadow Map (`2048x2048` D32_SFLOAT)
+    /// 2. Pass 0B: Camera Depth Pre-Pass -> Compute Hemisphere SSAO + Bilateral Blur
+    /// 3. Pass 1 : 3D PBR + Split-Sum IBL + Clearcoat + Specular AA + Specular Occlusion + Skybox
+    /// 4. Pass 2 : Modern Dark-Glass Studio UI
     pub fn draw_frame(
         &mut self,
         window_width: u32,
         window_height: u32,
         scene: &SceneConfig,
+        elapsed_sec: f32,
         ui_payload: Option<UiFramePayload<'_>>,
         capture_screenshot: Option<&Path>,
     ) -> Result<()> {
@@ -247,7 +769,18 @@ impl Renderer {
             return Ok(());
         }
 
+        if self.ibl.active_preset() != Some(scene.environment.preset) {
+            self.ibl.ensure_environment_baked(
+                &self.ctx,
+                &mut self.allocator,
+                scene.environment.preset,
+            )?;
+        }
+
         self.ensure_scene_meshes_uploaded(scene)?;
+        self.ensure_gltf_scene_loaded(scene)?;
+        self.ensure_gltf_pose_updated(scene)?;
+        self.ensure_tlas_up_to_date(scene)?;
 
         if let Some(ref ui) = ui_payload {
             if !ui.textures_delta.set.is_empty() || !ui.textures_delta.free.is_empty() {
@@ -264,7 +797,6 @@ impl Renderer {
         let image_available_sem = self.frame_sync.frames[frame_idx].image_available_semaphore;
         let cmd = self.frame_sync.frames[frame_idx].command_buffer;
 
-        // 1. Wait for previous GPU frame using this slot to complete.
         // SAFETY: `in_flight_fence` belongs to `self.ctx.device`.
         unsafe {
             self.ctx
@@ -273,7 +805,6 @@ impl Renderer {
                 .context("failed waiting on in_flight_fence")?;
         }
 
-        // 2. Acquire next presentable image from the Swapchain.
         // SAFETY: `image_available_sem` is unsignaled.
         let acquire_result = unsafe {
             self.swapchain.swapchain_loader.acquire_next_image(
@@ -301,13 +832,112 @@ impl Renderer {
                 .context("failed to reset in_flight_fence")?;
         }
 
-        // Update this frame slot's BDA SceneGpuData buffer.
         let aspect =
             self.swapchain.extent.width as f32 / self.swapchain.extent.height.max(1) as f32;
-        let view_proj_mat = scene.camera.view_proj_matrix(aspect);
+        let proj_mat = scene.camera.projection_matrix(aspect);
+        let view_mat = scene.camera.view_matrix();
+        let view_proj_mat = proj_mat * view_mat;
+        let inv_view_proj_mat = view_proj_mat.inverse();
         let light_vp_mat = scene.sun.light_view_proj_matrix(scene.camera.target);
         let eye = scene.camera.eye_position();
         let sun_dir = scene.sun.direction_to_sun();
+        let env_rot_rad = scene.environment.rotation_deg.to_radians();
+        let skybox_blur_lod = scene.environment.skybox_blur.clamp(0.0, 1.0) * 4.2;
+        let show_skybox_f = if scene.environment.show_skybox {
+            1.0
+        } else {
+            0.0
+        };
+
+        let inv_w = 1.0 / self.swapchain.extent.width.max(1) as f32;
+        let inv_h = 1.0 / self.swapchain.extent.height.max(1) as f32;
+        let gltf_materials_addr = self
+            .active_gltf_scene(scene)
+            .map_or(0, |g| g.materials_addr);
+
+        // Compute CPU AABB Frustum Culling list for the active architectural glTF scene!
+        let frustum = Frustum::from_view_proj(view_proj_mat);
+        let visible_gltf_indices: Vec<usize> = if let Some(gltf) = self.active_gltf_scene(scene) {
+            let total = gltf.primitives.len() as u32;
+            let indices: Vec<usize> = gltf
+                .primitives
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| {
+                    !scene.post_process.frustum_culling || frustum.intersects_aabb(p.world_aabb)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            self.last_cull_stats = Some((indices.len() as u32, total));
+            indices
+        } else {
+            self.last_cull_stats = None;
+            Vec::new()
+        };
+
+        // Pack active dynamic Point Lights (with organic fire-brazier flicker!)
+        let mut gpu_point_lights = [GpuPointLight::default(); MAX_POINT_LIGHTS];
+        let mut active_point_lights = 0usize;
+        let pl_scale = scene.post_process.point_light_scale.max(0.0);
+        for (idx, pl) in scene.point_lights.iter().filter(|l| l.enabled).enumerate() {
+            if active_point_lights >= MAX_POINT_LIGHTS {
+                break;
+            }
+            let flicker_mult = if pl.flicker && scene.animate_scene {
+                let phase = idx as f32 * 1.91;
+                1.0 + 0.14 * (elapsed_sec * 7.3 + phase).sin()
+                    + 0.07 * (elapsed_sec * 17.1 + phase * 2.3).sin()
+            } else {
+                1.0
+            };
+            gpu_point_lights[active_point_lights] = GpuPointLight {
+                pos_radius: [pl.position.x, pl.position.y, pl.position.z, pl.radius],
+                color_intensity: [
+                    pl.color[0],
+                    pl.color[1],
+                    pl.color[2],
+                    pl.intensity * pl_scale * flicker_mult,
+                ],
+            };
+            active_point_lights += 1;
+        }
+
+        let use_path_tracing = scene.post_process.path_tracing && self.rt.has_tlas();
+        let use_rt_shadows =
+            !use_path_tracing && scene.post_process.rt_shadows && self.rt.has_tlas();
+
+        // Reset Path Tracing accumulation whenever camera, sun, environment, or scene state changes.
+        if use_path_tracing {
+            let mut pt_hasher = DefaultHasher::new();
+            self.last_tlas_hash.hash(&mut pt_hasher);
+            for f in view_proj_mat.to_cols_array() {
+                f.to_bits().hash(&mut pt_hasher);
+            }
+            for f in [
+                sun_dir.x,
+                sun_dir.y,
+                sun_dir.z,
+                scene.sun.intensity,
+                scene.sun.color[0],
+                scene.sun.color[1],
+                scene.sun.color[2],
+                scene.environment.intensity,
+                scene.environment.rotation_deg,
+                scene.post_process.point_light_scale,
+            ] {
+                f.to_bits().hash(&mut pt_hasher);
+            }
+            scene.environment.preset.hash(&mut pt_hasher);
+            scene.post_process.pt_max_bounces.hash(&mut pt_hasher);
+            let pt_hash = pt_hasher.finish();
+            if pt_hash != self.last_pt_state_hash {
+                self.rt.reset_accumulation();
+                self.last_pt_state_hash = pt_hash;
+            }
+        } else {
+            self.rt.reset_accumulation();
+            self.last_pt_state_hash = 0;
+        }
 
         let scene_gpu = SceneGpuData {
             view_proj: view_proj_mat.to_cols_array_2d(),
@@ -336,11 +966,65 @@ impl Renderer {
                 scene.sun.shadow_softness,
                 if scene.sun.cast_shadows { 1.0 } else { 0.0 },
                 scene.debug_view.shader_id(),
-                scene.camera.z_near,
+                scene.environment.intensity,
+            ],
+            ibl_params: [
+                env_rot_rad,
+                skybox_blur_lod,
+                show_skybox_f,
+                scene.environment.specular_aa,
+            ],
+            screen_params: [
+                inv_w,
+                inv_h,
+                active_point_lights as f32,
+                if use_rt_shadows { 1.0 } else { 0.0 },
+            ],
+            materials_addr: gltf_materials_addr,
+            _pad_materials: 0,
+            point_lights: gpu_point_lights,
+            style_params: [
+                scene.style.shading_style.shader_id(),
+                scene.style.toon_threshold,
+                scene.style.toon_feather,
+                scene.style.rim_strength,
+            ],
+            shadow_tint_outline: [
+                scene.style.shadow_tint[0],
+                scene.style.shadow_tint[1],
+                scene.style.shadow_tint[2],
+                scene.style.outline_width_px,
+            ],
+            outline_color_pad: [
+                scene.style.outline_color[0],
+                scene.style.outline_color[1],
+                scene.style.outline_color[2],
+                if scene.style.outline_enabled { 1.0 } else { 0.0 },
             ],
         };
         self.scene_buffers[frame_idx].write_slice(std::slice::from_ref(&scene_gpu))?;
         let scene_data_addr = self.scene_buffers[frame_idx].device_address()?;
+
+        let proj_cols = proj_mat.to_cols_array_2d();
+        let ssao_pcs = SsaoPushConstants {
+            proj: proj_cols,
+            unproj: [
+                1.0 / proj_cols[0][0],
+                1.0 / proj_cols[1][1],
+                proj_cols[2][2],
+                proj_cols[3][2],
+            ],
+            params: [
+                scene.environment.ssao_radius,
+                0.025,
+                scene.environment.ssao_strength,
+                if scene.environment.ssao_enabled {
+                    1.0
+                } else {
+                    0.0
+                },
+            ],
+        };
 
         let img_idx = image_index as usize;
         let swapchain_image = self.swapchain.images[img_idx];
@@ -359,7 +1043,6 @@ impl Renderer {
             None
         };
 
-        // 3. Begin command buffer recording.
         // SAFETY: `in_flight_fence` guaranteed prior execution on `cmd` finished.
         unsafe {
             self.ctx
@@ -387,28 +1070,58 @@ impl Renderer {
             layer_count: 1,
         };
 
-        // --- PASS 0: Directional Shadow Map Dynamic Rendering (`2048x2048` D32_SFLOAT) ---
-        let shadow_to_write = vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-            .src_access_mask(vk::AccessFlags2::NONE)
-            .dst_stage_mask(
-                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-            )
-            .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
-            .old_layout(vk::ImageLayout::UNDEFINED)
-            .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-            .image(shadow_slot.image)
-            .subresource_range(depth_subresource);
-
-        let dep_shadow_write = vk::DependencyInfo::default()
-            .image_memory_barriers(std::slice::from_ref(&shadow_to_write));
+        if use_path_tracing {
+            // --- HARDWARE PROGRESSIVE PATH TRACING MODE (skips Raster + Shadow Map + SSAO!) ---
+            self.rt.record_pathtrace_pass(
+                &self.ctx.device,
+                cmd,
+                self.postprocess.hdr_image(),
+                self.ibl.runtime_set,
+                self.textures.descriptor_set,
+                scene_data_addr,
+                inv_view_proj_mat,
+                scene.post_process.pt_max_bounces,
+            );
+        } else {
+        // --- PASS 0A: Sun Shadow Map + Camera Depth Pre-Pass ---
+        let pre_depth_barriers = [
+            vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .src_access_mask(vk::AccessFlags2::NONE)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                )
+                .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                .image(shadow_slot.image)
+                .subresource_range(depth_subresource),
+            vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                )
+                .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                )
+                .dst_access_mask(
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                )
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                .image(self.depth.image)
+                .subresource_range(depth_subresource),
+        ];
 
         let shadow_depth_attachment = vk::RenderingAttachmentInfo::default()
             .image_view(shadow_slot.view)
             .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
             .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::STORE) // Store shadow depths for Pass 1 PCF sampling!
+            .store_op(vk::AttachmentStoreOp::STORE)
             .clear_value(vk::ClearValue {
                 depth_stencil: vk::ClearDepthStencilValue {
                     depth: 1.0,
@@ -420,7 +1133,6 @@ impl Renderer {
             width: ShadowSystem::RESOLUTION,
             height: ShadowSystem::RESOLUTION,
         };
-
         let rendering_shadow = vk::RenderingInfo::default()
             .render_area(vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
@@ -442,15 +1154,46 @@ impl Renderer {
             extent: shadow_extent,
         };
 
-        // SAFETY: `cmd` is recording and `shadow_slot` image/view are valid.
+        let viewport_3d = vk::Viewport {
+            x: 0.0,
+            y: self.swapchain.extent.height as f32,
+            width: self.swapchain.extent.width as f32,
+            height: -(self.swapchain.extent.height as f32),
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let scissor_3d = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: self.swapchain.extent,
+        };
+
+        let prepass_depth_attachment = vk::RenderingAttachmentInfo::default()
+            .image_view(self.depth.view)
+            .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE) // Stored for Compute SSAO!
+            .clear_value(vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue {
+                    depth: 1.0,
+                    stencil: 0,
+                },
+            });
+        let rendering_prepass = vk::RenderingInfo::default()
+            .render_area(scissor_3d)
+            .layer_count(1)
+            .depth_attachment(&prepass_depth_attachment);
+
+        // SAFETY: `cmd` is recording; depth targets are valid.
         unsafe {
-            self.ctx
-                .device
-                .cmd_pipeline_barrier2(cmd, &dep_shadow_write);
+            self.ctx.device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&pre_depth_barriers),
+            );
+
+            // 0A: Sun Shadow Map
             self.ctx
                 .device
                 .cmd_begin_rendering(cmd, &rendering_shadow);
-
             if scene.sun.cast_shadows {
                 self.ctx.device.cmd_bind_pipeline(
                     cmd,
@@ -472,10 +1215,9 @@ impl Renderer {
                     let Some(gpu_mesh) = self.meshes.get(&obj.primitive) else {
                         continue;
                     };
-                    let light_mvp = (light_vp_mat * obj.model_matrix()).to_cols_array_2d();
                     let shadow_pcs = ShadowPushConstants {
                         vertex_buffer_addr: gpu_mesh.vertex_addr,
-                        light_mvp,
+                        light_mvp: (light_vp_mat * obj.model_matrix()).to_cols_array_2d(),
                     };
                     self.ctx.device.cmd_bind_index_buffer(
                         cmd,
@@ -494,12 +1236,112 @@ impl Renderer {
                         .device
                         .cmd_draw_indexed(cmd, gpu_mesh.index_count, 1, 0, 0, 0);
                 }
+                if let Some(gltf) = self.active_gltf_scene(scene) {
+                    for prim in &gltf.primitives {
+                        let shadow_pcs = ShadowPushConstants {
+                            vertex_buffer_addr: prim.mesh.vertex_addr,
+                            light_mvp: (light_vp_mat * prim.transform).to_cols_array_2d(),
+                        };
+                        self.ctx.device.cmd_bind_index_buffer(
+                            cmd,
+                            prim.mesh.index_buffer.vk_buffer(),
+                            0,
+                            vk::IndexType::UINT32,
+                        );
+                        self.ctx.device.cmd_push_constants(
+                            cmd,
+                            self.shadow.pipeline_layout,
+                            vk::ShaderStageFlags::VERTEX,
+                            0,
+                            bytemuck::bytes_of(&shadow_pcs),
+                        );
+                        self.ctx.device.cmd_draw_indexed(
+                            cmd,
+                            prim.mesh.index_count,
+                            1,
+                            0,
+                            0,
+                            0,
+                        );
+                    }
+                }
             }
+            self.ctx.device.cmd_end_rendering(cmd);
 
+            // 0B: Camera Depth Pre-Pass for SSAO
+            self.ctx
+                .device
+                .cmd_begin_rendering(cmd, &rendering_prepass);
+            self.ctx.device.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.ssao.depth_prepass_pipeline,
+            );
+            self.ctx
+                .device
+                .cmd_set_viewport(cmd, 0, std::slice::from_ref(&viewport_3d));
+            self.ctx
+                .device
+                .cmd_set_scissor(cmd, 0, std::slice::from_ref(&scissor_3d));
+
+            for obj in scene.objects.iter().filter(|o| o.visible) {
+                let Some(gpu_mesh) = self.meshes.get(&obj.primitive) else {
+                    continue;
+                };
+                let cam_pcs = ShadowPushConstants {
+                    vertex_buffer_addr: gpu_mesh.vertex_addr,
+                    light_mvp: (view_proj_mat * obj.model_matrix()).to_cols_array_2d(),
+                };
+                self.ctx.device.cmd_bind_index_buffer(
+                    cmd,
+                    gpu_mesh.index_buffer.vk_buffer(),
+                    0,
+                    vk::IndexType::UINT32,
+                );
+                self.ctx.device.cmd_push_constants(
+                    cmd,
+                    self.ssao.depth_prepass_layout,
+                    vk::ShaderStageFlags::VERTEX,
+                    0,
+                    bytemuck::bytes_of(&cam_pcs),
+                );
+                self.ctx
+                    .device
+                    .cmd_draw_indexed(cmd, gpu_mesh.index_count, 1, 0, 0, 0);
+            }
+            if let Some(gltf) = self.active_gltf_scene(scene) {
+                for &prim_idx in &visible_gltf_indices {
+                    let prim = &gltf.primitives[prim_idx];
+                    let cam_pcs = ShadowPushConstants {
+                        vertex_buffer_addr: prim.mesh.vertex_addr,
+                        light_mvp: (view_proj_mat * prim.transform).to_cols_array_2d(),
+                    };
+                    self.ctx.device.cmd_bind_index_buffer(
+                        cmd,
+                        prim.mesh.index_buffer.vk_buffer(),
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+                    self.ctx.device.cmd_push_constants(
+                        cmd,
+                        self.ssao.depth_prepass_layout,
+                        vk::ShaderStageFlags::VERTEX,
+                        0,
+                        bytemuck::bytes_of(&cam_pcs),
+                    );
+                    self.ctx
+                        .device
+                        .cmd_draw_indexed(cmd, prim.mesh.index_count, 1, 0, 0, 0);
+                }
+            }
             self.ctx.device.cmd_end_rendering(cmd);
         }
 
-        // Transition ShadowMap (`ATTACHMENT -> SHADER_READ_ONLY`) + Swapchain Color + Camera Depth!
+        // 0C: Compute Hemisphere SSAO + Depth-Aware Bilateral Blur!
+        self.ssao
+            .record_compute_pass(&self.ctx.device, cmd, self.depth.image, &ssao_pcs);
+
+        // --- PASS 1: 3D Lit HDR Scene (`R16G16B16A16_SFLOAT`) + Skybox ---
         let pass1_barriers = [
             vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(
@@ -520,33 +1362,12 @@ impl Renderer {
                 .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
                 .old_layout(vk::ImageLayout::UNDEFINED)
                 .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .image(swapchain_image)
+                .image(self.postprocess.hdr_image())
                 .subresource_range(color_subresource),
-            vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(
-                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                )
-                .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
-                .dst_stage_mask(
-                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                )
-                .dst_access_mask(
-                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                )
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-                .image(self.depth.image)
-                .subresource_range(depth_subresource),
         ];
 
-        let dep_pass1 = vk::DependencyInfo::default().image_memory_barriers(&pass1_barriers);
-
-        // --- PASS 1: 3D Studio Scene Dynamic Rendering (PBR + PCF Soft Shadows) ---
         let color_attachment = vk::RenderingAttachmentInfo::default()
-            .image_view(swapchain_view)
+            .image_view(self.postprocess.hdr_view())
             .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
             .load_op(vk::AttachmentLoadOp::CLEAR)
             .store_op(vk::AttachmentStoreOp::STORE)
@@ -560,7 +1381,7 @@ impl Renderer {
             .image_view(self.depth.view)
             .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
             .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)
             .clear_value(vk::ClearValue {
                 depth_stencil: vk::ClearDepthStencilValue {
                     depth: 1.0,
@@ -569,30 +1390,25 @@ impl Renderer {
             });
 
         let rendering_3d = vk::RenderingInfo::default()
-            .render_area(vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: self.swapchain.extent,
-            })
+            .render_area(scissor_3d)
             .layer_count(1)
             .color_attachments(std::slice::from_ref(&color_attachment))
             .depth_attachment(&depth_attachment);
 
-        let viewport_3d = vk::Viewport {
-            x: 0.0,
-            y: self.swapchain.extent.height as f32,
-            width: self.swapchain.extent.width as f32,
-            height: -(self.swapchain.extent.height as f32),
-            min_depth: 0.0,
-            max_depth: 1.0,
-        };
-        let scissor_3d = vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent: self.swapchain.extent,
-        };
+        let sets_3d = [
+            shadow_slot.descriptor_set,
+            self.ibl.runtime_set,
+            self.ssao.runtime_set,
+            self.textures.descriptor_set,
+            self.rt.rt_set,
+        ];
 
-        // SAFETY: `cmd` is recording; shadow map is in `SHADER_READ_ONLY_OPTIMAL`.
+        // SAFETY: `cmd` is recording; shadow, IBL, SSAO, and Bindless textures are in `SHADER_READ_ONLY_OPTIMAL`.
         unsafe {
-            self.ctx.device.cmd_pipeline_barrier2(cmd, &dep_pass1);
+            self.ctx.device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&pass1_barriers),
+            );
             self.ctx.device.cmd_begin_rendering(cmd, &rendering_3d);
 
             self.ctx.device.cmd_bind_pipeline(
@@ -605,7 +1421,7 @@ impl Renderer {
                 vk::PipelineBindPoint::GRAPHICS,
                 self.mesh_pipeline.layout,
                 0,
-                std::slice::from_ref(&shadow_slot.descriptor_set),
+                &sets_3d,
                 &[],
             );
             self.ctx
@@ -636,6 +1452,7 @@ impl Renderer {
                         obj.emissive,
                         obj.pattern.shader_id(),
                     ],
+                    clearcoat_params: [obj.clearcoat, 0.06, -1.0, 0.0],
                 };
 
                 self.ctx.device.cmd_bind_index_buffer(
@@ -656,10 +1473,202 @@ impl Renderer {
                     .cmd_draw_indexed(cmd, gpu_mesh.index_count, 1, 0, 0, 0);
             }
 
+            if let Some(gltf) = self.active_gltf_scene(scene) {
+                self.ctx.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.gltf_pipeline.pipeline,
+                );
+                self.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.gltf_pipeline.layout,
+                    0,
+                    &sets_3d,
+                    &[],
+                );
+                for &prim_idx in &visible_gltf_indices {
+                    let prim = &gltf.primitives[prim_idx];
+                    let pcs = MeshPushConstants {
+                        scene_data_addr,
+                        vertex_buffer_addr: prim.mesh.vertex_addr,
+                        model: prim.transform.to_cols_array_2d(),
+                        base_color_metallic: [1.0, 1.0, 1.0, 0.0],
+                        material_params: [0.6, 0.0, 0.0, 0.0],
+                        clearcoat_params: [0.0, 0.06, prim.material_index as f32, 0.0],
+                    };
+                    self.ctx.device.cmd_bind_index_buffer(
+                        cmd,
+                        prim.mesh.index_buffer.vk_buffer(),
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+                    self.ctx.device.cmd_push_constants(
+                        cmd,
+                        self.gltf_pipeline.layout,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        bytemuck::bytes_of(&pcs),
+                    );
+                    self.ctx
+                        .device
+                        .cmd_draw_indexed(cmd, prim.mesh.index_count, 1, 0, 0, 0);
+                }
+            }
+
+            // Inverted-Hull Comic Outline Pass (Front-Face Culled clip-space normal extrusion!)
+            if scene.style.outline_enabled
+                && scene.debug_view == crate::scene::DebugViewMode::LitPbr
+            {
+                self.ctx.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.outline_pipeline.pipeline,
+                );
+                self.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.outline_pipeline.layout,
+                    0,
+                    &sets_3d,
+                    &[],
+                );
+                for obj in scene
+                    .objects
+                    .iter()
+                    .filter(|o| o.visible && !o.is_ground_grid)
+                {
+                    let Some(gpu_mesh) = self.meshes.get(&obj.primitive) else {
+                        continue;
+                    };
+                    let pcs = MeshPushConstants {
+                        scene_data_addr,
+                        vertex_buffer_addr: gpu_mesh.vertex_addr,
+                        model: obj.model_matrix().to_cols_array_2d(),
+                        base_color_metallic: [
+                            obj.base_color[0],
+                            obj.base_color[1],
+                            obj.base_color[2],
+                            obj.metallic,
+                        ],
+                        material_params: [obj.roughness, 0.0, 0.0, 0.0],
+                        clearcoat_params: [0.0, 0.06, -1.0, 0.0],
+                    };
+                    self.ctx.device.cmd_bind_index_buffer(
+                        cmd,
+                        gpu_mesh.index_buffer.vk_buffer(),
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+                    self.ctx.device.cmd_push_constants(
+                        cmd,
+                        self.outline_pipeline.layout,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        bytemuck::bytes_of(&pcs),
+                    );
+                    self.ctx
+                        .device
+                        .cmd_draw_indexed(cmd, gpu_mesh.index_count, 1, 0, 0, 0);
+                }
+                if let Some(gltf) = self.active_gltf_scene(scene) {
+                    for &prim_idx in &visible_gltf_indices {
+                        let prim = &gltf.primitives[prim_idx];
+                        let pcs = MeshPushConstants {
+                            scene_data_addr,
+                            vertex_buffer_addr: prim.mesh.vertex_addr,
+                            model: prim.transform.to_cols_array_2d(),
+                            base_color_metallic: [1.0, 1.0, 1.0, 0.0],
+                            material_params: [0.6, 0.0, 0.0, 0.0],
+                            clearcoat_params: [0.0, 0.06, prim.material_index as f32, 0.0],
+                        };
+                        self.ctx.device.cmd_bind_index_buffer(
+                            cmd,
+                            prim.mesh.index_buffer.vk_buffer(),
+                            0,
+                            vk::IndexType::UINT32,
+                        );
+                        self.ctx.device.cmd_push_constants(
+                            cmd,
+                            self.outline_pipeline.layout,
+                            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            bytemuck::bytes_of(&pcs),
+                        );
+                        self.ctx.device.cmd_draw_indexed(
+                            cmd,
+                            prim.mesh.index_count,
+                            1,
+                            0,
+                            0,
+                            0,
+                        );
+                    }
+                }
+            }
+
+            if scene.environment.show_skybox {
+                let skybox_pcs = SkyboxPushConstants {
+                    inv_view_proj: inv_view_proj_mat.to_cols_array_2d(),
+                    camera_pos: [eye.x, eye.y, eye.z, 1.0],
+                    env_params: [
+                        scene.environment.intensity,
+                        env_rot_rad,
+                        skybox_blur_lod,
+                        show_skybox_f,
+                    ],
+                };
+                self.ctx.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.ibl.skybox_pipeline,
+                );
+                self.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.ibl.skybox_layout,
+                    0,
+                    std::slice::from_ref(&self.ibl.runtime_set),
+                    &[],
+                );
+                self.ctx.device.cmd_push_constants(
+                    cmd,
+                    self.ibl.skybox_layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    bytemuck::bytes_of(&skybox_pcs),
+                );
+                self.ctx.device.cmd_draw(cmd, 3, 1, 0, 0);
+            }
+
             self.ctx.device.cmd_end_rendering(cmd);
         }
+        } // end else (Real-Time Raster Mode)
 
-        // --- PASS 2: Studio UI Overlay Dynamic Rendering (`loadOp = LOAD` + Alpha Blend) ---
+        // --- PASS 1.5: Compute Gaussian Bloom + Bokeh DoF + Vignette + ACES Tonemap ---
+        self.postprocess.record_bloom_and_tonemap(
+            &self.ctx.device,
+            cmd,
+            swapchain_image,
+            swapchain_view,
+            self.swapchain.extent,
+            self.depth.image,
+            use_path_tracing,
+            scene.post_process.bloom_enabled,
+            scene.post_process.bloom_threshold,
+            scene.post_process.bloom_intensity,
+            scene.post_process.exposure,
+            scene.post_process.vignette,
+            scene.post_process.dof_strength,
+            scene.camera.distance,
+            if use_path_tracing {
+                0.0
+            } else {
+                scene.debug_view.shader_id()
+            },
+        );
+
+        // --- PASS 2: Studio UI Overlay Dynamic Rendering ---
         if let Some(ref ui) = ui_payload {
             if !ui.clipped_primitives.is_empty() {
                 let ui_barrier = vk::ImageMemoryBarrier2::default()
@@ -674,12 +1683,14 @@ impl Renderer {
                     .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                     .image(swapchain_image)
                     .subresource_range(color_subresource);
-                let dep_ui = vk::DependencyInfo::default()
-                    .image_memory_barriers(std::slice::from_ref(&ui_barrier));
 
-                // SAFETY: Synchronizes 3D color writes before UI alpha-blended reads/writes.
+                // SAFETY: Synchronizes 3D/skybox color writes before UI alpha-blended reads/writes.
                 unsafe {
-                    self.ctx.device.cmd_pipeline_barrier2(cmd, &dep_ui);
+                    self.ctx.device.cmd_pipeline_barrier2(
+                        cmd,
+                        &vk::DependencyInfo::default()
+                            .image_memory_barriers(std::slice::from_ref(&ui_barrier)),
+                    );
                 }
 
                 self.egui_renderer.record_rendering_pass(
@@ -712,12 +1723,13 @@ impl Renderer {
                 .image(swapchain_image)
                 .subresource_range(color_subresource);
 
-            let dep_to_present = vk::DependencyInfo::default()
-                .image_memory_barriers(std::slice::from_ref(&to_present));
-
             // SAFETY: `cmd` is recording and `swapchain_image` is in `COLOR_ATTACHMENT_OPTIMAL`.
             unsafe {
-                self.ctx.device.cmd_pipeline_barrier2(cmd, &dep_to_present);
+                self.ctx.device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default()
+                        .image_memory_barriers(std::slice::from_ref(&to_present)),
+                );
             }
         }
 
@@ -726,7 +1738,6 @@ impl Renderer {
             self.ctx.device.end_command_buffer(cmd)?;
         }
 
-        // 4. Submit via Vulkan 1.3 `vkQueueSubmit2`.
         let wait_sem_info = vk::SemaphoreSubmitInfo::default()
             .semaphore(image_available_sem)
             .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT);
@@ -767,7 +1778,6 @@ impl Renderer {
             save_res?;
         }
 
-        // 5. Present Swapchain image.
         let present_info = vk::PresentInfoKHR::default()
             .wait_semaphores(std::slice::from_ref(&render_finished_sem))
             .swapchains(std::slice::from_ref(&self.swapchain.swapchain))
@@ -801,7 +1811,7 @@ impl Renderer {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        // SAFETY: Wait until all queues are idle before retiring swapchain and depth buffer.
+        // SAFETY: Wait until all queues are idle before retiring swapchain, depth, and SSAO targets.
         unsafe {
             self.ctx.device.device_wait_idle()?;
         }
@@ -809,17 +1819,30 @@ impl Renderer {
         self.swapchain.recreate(&self.ctx, width, height)?;
         self.depth
             .recreate(&self.ctx.device, &mut self.allocator, self.swapchain.extent)?;
+        self.ssao.resize(
+            &self.ctx.device,
+            &mut self.allocator,
+            self.swapchain.extent,
+            self.depth.view,
+        )?;
+        self.postprocess.resize(
+            &self.ctx.device,
+            &mut self.allocator,
+            self.swapchain.extent,
+            self.depth.view,
+        )?;
+        self.rt.resize(
+            &self.ctx.device,
+            &mut self.allocator,
+            self.swapchain.extent,
+            self.postprocess.hdr_view(),
+        )?;
         self.frame_sync
             .recreate_present_semaphores(&self.ctx.device, self.swapchain.images.len())?;
 
         if self.swapchain.format != prev_format {
-            // SAFETY: GPU is idle.
-            unsafe { self.mesh_pipeline.destroy(&self.ctx.device) };
-            self.mesh_pipeline = GraphicsPipeline::new_mesh3d(
-                &self.ctx.device,
-                self.swapchain.format,
-                self.shadow.descriptor_set_layout,
-            )?;
+            self.postprocess
+                .recreate_tonemap_pipeline(&self.ctx.device, self.swapchain.format)?;
             self.egui_renderer
                 .recreate_pipeline(&self.ctx.device, self.swapchain.format)?;
         }
@@ -829,20 +1852,41 @@ impl Renderer {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
-        // Explicit Vulkan destruction order:
-        // 1. Wait for GPU idle
-        // 2. Destroy pipelines, ShadowSystem, EguiRenderer, meshes, scene buffers, and DepthTarget BEFORE allocator!
-        // 3. Destroy FrameSync & Swapchain
-        // 4. Drop `gpu-allocator` BEFORE destroying `ash::Device`
-        // 5. Destroy `VulkanContext`
-        // SAFETY: `device_wait_idle` ensures no GPU work is active; all allocations freed before allocator drop.
+        // SAFETY: `device_wait_idle` ensures no GPU work is active; `ssao` destroyed BEFORE `shadow`
+        // (since `ssao` borrows `shadow.pipeline_layout`), and all allocations freed before allocator drop.
         unsafe {
             let _ = self.ctx.device.device_wait_idle();
             self.mesh_pipeline.destroy(&self.ctx.device);
+            self.gltf_pipeline.destroy(&self.ctx.device);
+            self.outline_pipeline.destroy(&self.ctx.device);
+            self.rt.destroy(&self.ctx, &mut self.allocator);
+            self.postprocess
+                .destroy(&self.ctx.device, &mut self.allocator);
+            if let Some(mut gltf) = self.gltf_scene.take() {
+                gltf.materials_buffer
+                    .destroy(&self.ctx.device, &mut self.allocator);
+                for mut p in gltf.primitives.drain(..) {
+                    if let Some(mut blas) = p.mesh.blas.take() {
+                        blas.destroy(&self.ctx, &mut self.allocator);
+                    }
+                    p.mesh
+                        .vertex_buffer
+                        .destroy(&self.ctx.device, &mut self.allocator);
+                    p.mesh
+                        .index_buffer
+                        .destroy(&self.ctx.device, &mut self.allocator);
+                }
+            }
+            self.textures.destroy(&self.ctx.device, &mut self.allocator);
+            self.ssao.destroy(&self.ctx.device, &mut self.allocator);
+            self.ibl.destroy(&self.ctx.device, &mut self.allocator);
             self.shadow.destroy(&self.ctx.device, &mut self.allocator);
             self.egui_renderer
                 .destroy(&self.ctx.device, &mut self.allocator);
             for (_, mut mesh) in self.meshes.drain() {
+                if let Some(mut blas) = mesh.blas.take() {
+                    blas.destroy(&self.ctx, &mut self.allocator);
+                }
                 mesh.vertex_buffer
                     .destroy(&self.ctx.device, &mut self.allocator);
                 mesh.index_buffer

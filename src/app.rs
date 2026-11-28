@@ -27,6 +27,7 @@ pub struct RendererApp {
     egui_state: Option<egui_winit::State>,
     renderer: Option<Renderer>,
     window: Option<Window>,
+    start_instant: Instant,
     last_frame_instant: Instant,
     pressed_keys: HashSet<KeyCode>,
     lmb_dragging: bool,
@@ -50,6 +51,7 @@ impl RendererApp {
             egui_state: None,
             renderer: None,
             window: None,
+            start_instant: Instant::now(),
             last_frame_instant: Instant::now(),
             pressed_keys: HashSet::new(),
             lmb_dragging: false,
@@ -100,7 +102,7 @@ impl RendererApp {
     }
 
     fn step_simulation_and_camera(&mut self, dt_sec: f32) {
-        if self.scene.animate_scene {
+        if self.scene.animate_scene && !self.scene.post_process.path_tracing {
             for obj in &mut self.scene.objects {
                 if obj.auto_rotate_deg_per_sec.abs() > f32::EPSILON {
                     obj.rotation_deg.y =
@@ -133,10 +135,13 @@ impl RendererApp {
                 up -= 1.0;
             }
 
+            let sprint = self.pressed_keys.contains(&KeyCode::ShiftLeft)
+                || self.pressed_keys.contains(&KeyCode::ShiftRight);
+
             if forward != 0.0 || right != 0.0 || up != 0.0 {
                 self.scene
                     .camera
-                    .translate_local(forward, right, up, dt_sec);
+                    .translate_local(forward, right, up, dt_sec, sprint);
             }
         }
     }
@@ -211,7 +216,15 @@ impl ApplicationHandler for RendererApp {
                             physical_key,
                             PhysicalKey::Code(KeyCode::KeyR)
                         ) {
-                            self.scene.camera.reset();
+                            if let Some(ref path) = self.scene.gltf_scene_path {
+                                if path.contains("sponza") {
+                                    self.scene.camera = SceneConfig::preset_sponza_atrium().camera;
+                                } else {
+                                    self.scene.camera = SceneConfig::preset_anime_character().camera;
+                                }
+                            } else {
+                                self.scene.camera.reset();
+                            }
                         }
                     }
                 }
@@ -234,7 +247,11 @@ impl ApplicationHandler for RendererApp {
                     let dy = (position.y - prev.y) as f32;
                     if !self.egui_ctx.is_using_pointer() {
                         if self.lmb_dragging {
-                            self.scene.camera.orbit(dx, dy);
+                            if self.scene.camera.fps_mode {
+                                self.scene.camera.look_fps(dx, dy);
+                            } else {
+                                self.scene.camera.orbit(dx, dy);
+                            }
                         } else if self.rmb_or_mmb_dragging {
                             self.scene.camera.pan(dx, dy);
                         }
@@ -277,6 +294,9 @@ impl ApplicationHandler for RendererApp {
                         let raw_input = egui_state.take_egui_input(window);
                         let gpu_name = renderer.gpu_name().to_owned();
                         let tri_count = renderer.active_triangle_count(&self.scene);
+                        let cull_stats = renderer.cull_stats();
+                        let pt_spp = renderer.pathtrace_samples();
+                        let has_skeleton = renderer.has_active_skeleton(&self.scene);
                         let full_output = self.egui_ctx.run(raw_input, |ctx| {
                             self.hud.draw(
                                 ctx,
@@ -284,6 +304,9 @@ impl ApplicationHandler for RendererApp {
                                 &gpu_name,
                                 (size.width, size.height),
                                 tri_count,
+                                cull_stats,
+                                pt_spp,
+                                has_skeleton,
                                 dt_sec,
                             );
                         });
@@ -310,31 +333,44 @@ impl ApplicationHandler for RendererApp {
                     false
                 };
 
-                let screenshot_path = if should_capture {
+                let photo_request = self.hud.take_photo_capture_path();
+                let screenshot_path_buf = photo_request.as_deref().or(if should_capture {
                     self.args.screenshot.as_deref()
                 } else {
                     None
-                };
-
-                let ui_payload = full_output.as_ref().map(|out| UiFramePayload {
-                    textures_delta: &out.textures_delta,
-                    clipped_primitives: &clipped_primitives,
-                    pixels_per_point: out.pixels_per_point,
                 });
 
+                // When capturing a clean Studio Photo via HUD button, omit UI overlay for a crisp HUD-free PNG!
+                let ui_payload = if photo_request.is_some() {
+                    None
+                } else {
+                    full_output.as_ref().map(|out| UiFramePayload {
+                        textures_delta: &out.textures_delta,
+                        clipped_primitives: &clipped_primitives,
+                        pixels_per_point: out.pixels_per_point,
+                    })
+                };
+
+                let elapsed_sec = self.start_instant.elapsed().as_secs_f32();
                 if let Err(err) = renderer.draw_frame(
                     size.width,
                     size.height,
                     &self.scene,
+                    elapsed_sec,
                     ui_payload,
-                    screenshot_path,
+                    screenshot_path_buf,
                 ) {
                     self.fatal_error = Some(err);
                     event_loop.exit();
                     return;
                 }
 
-                if screenshot_path.is_some() {
+                if let Some(ref saved_path) = photo_request {
+                    self.hud.status_toast = Some((
+                        format!("Saved {} (HUD-free!)", saved_path.display()),
+                        4.0,
+                    ));
+                } else if screenshot_path_buf.is_some() {
                     self.screenshot_captured = true;
                 }
 

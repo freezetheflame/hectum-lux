@@ -12,16 +12,42 @@ use crate::app::RendererApp;
 use crate::cli::CliArgs;
 use crate::renderer::RendererError;
 use crate::renderer::context::validation_issue_count;
-use crate::scene::SceneConfig;
+use crate::scene::skinning::CharacterPose;
+use crate::scene::{SceneConfig, ShadingStyle};
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let args = CliArgs::parse();
-    let scene = match args.scene.as_deref() {
+    let mut scene = match args.scene.as_deref() {
         Some(path) => SceneConfig::load_from_file(path)?,
         None => SceneConfig::default(),
     };
+    if let Some(ref char_path) = args.character {
+        scene = SceneConfig::preset_anime_character();
+        scene.gltf_scene_path = Some(char_path.clone());
+    }
+    if let Some(ref style_str) = args.style {
+        match style_str.to_lowercase().as_str() {
+            "pbr" | "realistic" => scene.style.apply_preset(ShadingStyle::RealisticPbr),
+            "endfield" | "stylized" => scene.style.apply_preset(ShadingStyle::EndfieldStylized),
+            "genshin" | "toon" | "anime" => scene.style.apply_preset(ShadingStyle::GenshinToon),
+            other => log::warn!("Unknown --style '{other}' (expected pbr, endfield, or genshin)"),
+        }
+    }
+    if let Some(ref pose_str) = args.pose {
+        match pose_str.to_lowercase().as_str() {
+            "relaxed" | "stand" => scene.pose.preset = CharacterPose::RelaxedStand,
+            "operator" | "hero" | "idle" => scene.pose.preset = CharacterPose::HeroicIdle,
+            "wave" => scene.pose.preset = CharacterPose::AnimeWave,
+            "combat" | "action" => scene.pose.preset = CharacterPose::ActionReady,
+            "tpose" | "bind" => scene.pose.preset = CharacterPose::TPose,
+            other => log::warn!("Unknown --pose '{other}' (expected relaxed, operator, wave, combat, or tpose)"),
+        }
+    }
+    if args.pathtrace {
+        scene.post_process.path_tracing = true;
+    }
 
     let event_loop = EventLoop::new().context("failed to create Win32 winit EventLoop")?;
     event_loop.set_control_flow(ControlFlow::Poll);

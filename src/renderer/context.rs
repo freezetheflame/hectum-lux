@@ -71,6 +71,8 @@ pub struct VulkanContext {
     pub physical_device: vk::PhysicalDevice,
     pub queue_family_index: u32,
     pub device_name: String,
+    pub ray_tracing_supported: bool,
+    pub accel_struct_loader: Option<ash::khr::acceleration_structure::Device>,
     pub surface_loader: ash::khr::surface::Instance,
     pub surface: vk::SurfaceKHR,
     pub debug_utils_loader: Option<ash::ext::debug_utils::Instance>,
@@ -159,10 +161,10 @@ impl VulkanContext {
         }
         .context("failed to create Win32 VkSurfaceKHR")?;
 
-        let (physical_device, queue_family_index, device_name) =
+        let (physical_device, queue_family_index, device_name, ray_tracing_supported) =
             Self::pick_physical_device(&instance, &surface_loader, surface)?;
         log::info!(
-            "Selected GPU: {device_name} (queue family index = {queue_family_index})"
+            "Selected GPU: {device_name} (queue family index = {queue_family_index}, hardware RT = {ray_tracing_supported})"
         );
 
         let queue_priorities = [1.0_f32];
@@ -170,25 +172,55 @@ impl VulkanContext {
             .queue_family_index(queue_family_index)
             .queue_priorities(&queue_priorities);
 
-        let device_extensions = [ash::khr::swapchain::NAME.as_ptr()];
+        let mut device_extensions = vec![ash::khr::swapchain::NAME.as_ptr()];
+        if ray_tracing_supported {
+            device_extensions.push(ash::khr::acceleration_structure::NAME.as_ptr());
+            device_extensions.push(ash::khr::deferred_host_operations::NAME.as_ptr());
+            device_extensions.push(ash::khr::ray_query::NAME.as_ptr());
+        }
 
+        let features_10 = vk::PhysicalDeviceFeatures::default().sampler_anisotropy(true);
         let mut features_12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
-            .scalar_block_layout(true);
+            .scalar_block_layout(true)
+            .descriptor_indexing(true)
+            .shader_sampled_image_array_non_uniform_indexing(true)
+            .descriptor_binding_partially_bound(true)
+            .descriptor_binding_sampled_image_update_after_bind(true)
+            .runtime_descriptor_array(true);
         let mut features_13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true);
+        let mut features_accel =
+            vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
+        let mut features_ray_query =
+            vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
 
-        let device_create_info = vk::DeviceCreateInfo::default()
+        let mut device_create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(std::slice::from_ref(&queue_info))
             .enabled_extension_names(&device_extensions)
+            .enabled_features(&features_10)
             .push_next(&mut features_12)
             .push_next(&mut features_13);
 
+        if ray_tracing_supported {
+            device_create_info = device_create_info
+                .push_next(&mut features_accel)
+                .push_next(&mut features_ray_query);
+        }
+
         // SAFETY: `physical_device` was verified to support Vulkan 1.3, swapchain, BDA,
-        // Dynamic Rendering, and Synchronization2, and all create-info pointers are valid.
+        // Dynamic Rendering, Synchronization2, and (if enabled) hardware Ray Query / AS.
         let device = unsafe { instance.create_device(physical_device, &device_create_info, None) }
             .context("failed to create Vulkan 1.3 logical device")?;
+
+        let accel_struct_loader = if ray_tracing_supported {
+            Some(ash::khr::acceleration_structure::Device::new(
+                &instance, &device,
+            ))
+        } else {
+            None
+        };
 
         // SAFETY: Queue index 0 of `queue_family_index` was requested in `device_create_info`.
         let graphics_queue = unsafe { device.get_device_queue(queue_family_index, 0) };
@@ -199,6 +231,8 @@ impl VulkanContext {
             physical_device,
             queue_family_index,
             device_name,
+            ray_tracing_supported,
+            accel_struct_loader,
             surface_loader,
             surface,
             debug_utils_loader,
@@ -212,7 +246,7 @@ impl VulkanContext {
         instance: &ash::Instance,
         surface_loader: &ash::khr::surface::Instance,
         surface: vk::SurfaceKHR,
-    ) -> Result<(vk::PhysicalDevice, u32, String)> {
+    ) -> Result<(vk::PhysicalDevice, u32, String, bool)> {
         // SAFETY: `instance` is a valid Vulkan instance.
         let devices = unsafe { instance.enumerate_physical_devices() }
             .context("failed to enumerate physical devices")?;
@@ -221,7 +255,7 @@ impl VulkanContext {
             bail!("no Vulkan-capable GPUs detected");
         }
 
-        let mut best_candidate: Option<(u32, vk::PhysicalDevice, u32, String)> = None;
+        let mut best_candidate: Option<(u32, vk::PhysicalDevice, u32, String, bool)> = None;
 
         for pdevice in devices {
             // SAFETY: `pdevice` was returned by `enumerate_physical_devices`.
@@ -236,38 +270,58 @@ impl VulkanContext {
                 continue;
             }
 
-            // Check required device extensions (`VK_KHR_swapchain`).
+            // Check required device extensions (`VK_KHR_swapchain`) and optional hardware RT extensions.
             // SAFETY: `pdevice` is valid.
             let extensions = unsafe { instance.enumerate_device_extension_properties(pdevice) }
                 .unwrap_or_default();
-            let has_swapchain = extensions.iter().any(|ext| {
-                ext.extension_name_as_c_str()
-                    .map(|ext_name| ext_name == ash::khr::swapchain::NAME)
-                    .unwrap_or(false)
-            });
-            if !has_swapchain {
+            let has_ext = |target: &CStr| -> bool {
+                extensions.iter().any(|ext| {
+                    ext.extension_name_as_c_str()
+                        .map(|ext_name| ext_name == target)
+                        .unwrap_or(false)
+                })
+            };
+            if !has_ext(ash::khr::swapchain::NAME) {
                 continue;
             }
 
-            // Check required Vulkan 1.2 + 1.3 core features.
+            let has_rt_exts = has_ext(ash::khr::acceleration_structure::NAME)
+                && has_ext(ash::khr::deferred_host_operations::NAME)
+                && has_ext(ash::khr::ray_query::NAME);
+
+            // Check required Vulkan 1.2 + 1.3 core features (+ optional RT features).
             let mut features_12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut features_13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut features_accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+            let mut features_ray_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
             let mut features2 = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut features_12)
-                .push_next(&mut features_13);
+                .push_next(&mut features_13)
+                .push_next(&mut features_accel)
+                .push_next(&mut features_ray_query);
             // SAFETY: `pdevice` supports >= Vulkan 1.3 (`vkGetPhysicalDeviceFeatures2` is core).
             unsafe { instance.get_physical_device_features2(pdevice, &mut features2) };
 
-            if features_12.buffer_device_address != vk::TRUE
+            if features2.features.sampler_anisotropy != vk::TRUE
+                || features_12.buffer_device_address != vk::TRUE
                 || features_12.scalar_block_layout != vk::TRUE
+                || features_12.descriptor_indexing != vk::TRUE
+                || features_12.shader_sampled_image_array_non_uniform_indexing != vk::TRUE
+                || features_12.descriptor_binding_partially_bound != vk::TRUE
+                || features_12.descriptor_binding_sampled_image_update_after_bind != vk::TRUE
+                || features_12.runtime_descriptor_array != vk::TRUE
                 || features_13.dynamic_rendering != vk::TRUE
                 || features_13.synchronization2 != vk::TRUE
             {
                 log::debug!(
-                    "Skipping '{name}': missing DynamicRendering, Synchronization2, BDA, or ScalarBlockLayout"
+                    "Skipping '{name}': missing required Vulkan 1.3 or Bindless Descriptor Indexing features"
                 );
                 continue;
             }
+
+            let rt_supported = has_rt_exts
+                && features_accel.acceleration_structure == vk::TRUE
+                && features_ray_query.ray_query == vk::TRUE;
 
             // Find a queue family supporting both Graphics and Win32 Surface Presentation.
             // SAFETY: `pdevice` is valid.
@@ -276,7 +330,10 @@ impl VulkanContext {
             let mut graphics_present_q = None;
             for (idx, qf) in queue_families.iter().enumerate() {
                 let q_idx = idx as u32;
-                if !qf.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
+                if !qf
+                    .queue_flags
+                    .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                {
                     continue;
                 }
                 // SAFETY: `pdevice`, `q_idx`, and `surface` are valid.
@@ -298,19 +355,19 @@ impl VulkanContext {
                 vk::PhysicalDeviceType::DISCRETE_GPU => 10_000,
                 vk::PhysicalDeviceType::INTEGRATED_GPU => 1_000,
                 _ => 100,
-            };
+            } + if rt_supported { 500 } else { 0 };
 
             if best_candidate
                 .as_ref()
-                .map(|(best_score, _, _, _)| score > *best_score)
+                .map(|(best_score, _, _, _, _)| score > *best_score)
                 .unwrap_or(true)
             {
-                best_candidate = Some((score, pdevice, q_idx, name));
+                best_candidate = Some((score, pdevice, q_idx, name, rt_supported));
             }
         }
 
         best_candidate
-            .map(|(_, pdevice, q_idx, name)| (pdevice, q_idx, name))
+            .map(|(_, pdevice, q_idx, name, rt)| (pdevice, q_idx, name, rt))
             .ok_or_else(|| {
                 anyhow!(
                     "no suitable Vulkan 1.3 GPU found supporting Dynamic Rendering, \

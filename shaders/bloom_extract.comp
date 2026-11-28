@@ -1,0 +1,43 @@
+#version 460
+#extension GL_EXT_scalar_block_layout : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_hdr_scene;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_bloom_out;
+
+layout(push_constant, scalar) uniform BloomExtractPush {
+    vec4 params; // x = threshold, y = soft_knee, z = 0, w = 0
+} pcs;
+
+void main() {
+    ivec2 dst_size = imageSize(u_bloom_out);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= dst_size.x || gid.y >= dst_size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(dst_size);
+    vec2 src_texel = 1.0 / vec2(textureSize(u_hdr_scene, 0));
+
+    // 4-tap box downsample prevents single-pixel firefly flickering in bloom
+    vec3 c0 = textureLod(u_hdr_scene, uv + src_texel * vec2(-0.5, -0.5), 0.0).rgb;
+    vec3 c1 = textureLod(u_hdr_scene, uv + src_texel * vec2( 0.5, -0.5), 0.0).rgb;
+    vec3 c2 = textureLod(u_hdr_scene, uv + src_texel * vec2(-0.5,  0.5), 0.0).rgb;
+    vec3 c3 = textureLod(u_hdr_scene, uv + src_texel * vec2( 0.5,  0.5), 0.0).rgb;
+    vec3 color = max((c0 + c1 + c2 + c3) * 0.25, vec3(0.0));
+
+    // Clamp extreme HDR spikes to prevent NaN/Inf bloom explosions
+    color = min(color, vec3(24.0));
+
+    float brightness = max(color.r, max(color.g, color.b));
+    float threshold = max(pcs.params.x, 0.01);
+    float knee = threshold * max(pcs.params.y, 0.05);
+
+    float soft = brightness - threshold + knee;
+    soft = clamp(soft, 0.0, 2.0 * knee);
+    soft = (soft * soft) / max(4.0 * knee, 1e-5);
+
+    float contrib = max(soft, brightness - threshold) / max(brightness, 1e-5);
+    imageStore(u_bloom_out, gid, vec4(color * max(contrib, 0.0), 1.0));
+}
