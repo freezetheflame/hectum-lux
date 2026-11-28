@@ -77,6 +77,9 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Sc
     MaterialBuffer materials;
     MaterialBuffer char_materials;
     GpuPointLight point_lights[8];
+    vec4 style_params;        // x = shading_style (0=PBR, 1=Endfield, 2=Genshin), y = toon_threshold, z = toon_feather, w = rim_strength
+    vec4 shadow_tint_outline; // rgb = shadow_tint, w = outline_width_px
+    vec4 outline_color_pad;   // rgb = outline_color, w = outline_enabled
 };
 
 layout(push_constant, scalar) uniform PtPushConstants {
@@ -209,6 +212,55 @@ bool trace_shadow_ray(vec3 origin, vec3 dir, float max_dist) {
     return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
 }
 
+vec3 eval_genshin_sky(vec3 ray, float env_intensity) {
+    float h = clamp(ray.y, -0.15, 1.0);
+    vec3 zenith_col  = vec3(0.08, 0.28, 0.78);
+    vec3 mid_sky_col = vec3(0.28, 0.58, 0.96);
+    vec3 horiz_col   = vec3(0.86, 0.92, 0.98);
+    vec3 ground_col  = vec3(0.42, 0.56, 0.78);
+
+    vec3 sky = (h >= 0.0)
+        ? mix(horiz_col, mix(mid_sky_col, zenith_col, smoothstep(0.18, 0.85, h)), smoothstep(0.0, 0.42, h))
+        : mix(horiz_col, ground_col, smoothstep(0.0, -0.15, h));
+
+    vec3 sun_hint = normalize(vec3(0.45, 0.58, 0.68));
+    float sun_glow = pow(max(dot(ray, sun_hint), 0.0), 10.0) * 0.22;
+    sky += vec3(1.0, 0.96, 0.84) * sun_glow;
+    return sky * clamp(env_intensity * 0.92, 0.55, 1.05);
+}
+
+// One-ray RTX silhouette depth-offset rim probe (JasonMa HDRP RT Toon technique!)
+float trace_rt_depth_rim(vec3 hit_pos, float hit_t, vec3 L, vec3 cam_pos, float rim_px) {
+    vec4 clip_cur = pcs.scene.view_proj * vec4(hit_pos, 1.0);
+    vec4 clip_lit = pcs.scene.view_proj * vec4(hit_pos + L * 0.15, 1.0);
+    vec2 ndc_cur = clip_cur.xy / max(clip_cur.w, 1e-4);
+    vec2 ndc_lit = clip_lit.xy / max(clip_lit.w, 1e-4);
+    vec2 rim_dir = ndc_lit - ndc_cur;
+    float rlen = length(rim_dir);
+    vec2 dir_ndc = (rlen > 1e-5) ? (rim_dir / rlen) : vec2(1.0, 0.0);
+
+    vec2 off_ndc = ndc_cur + dir_ndc * (rim_px * 2.0) * pcs.scene.screen_params.xy;
+    vec4 p_near = pcs.inv_view_proj * vec4(off_ndc, 0.0, 1.0);
+    vec4 p_far  = pcs.inv_view_proj * vec4(off_ndc, 1.0, 1.0);
+    vec3 r_orig = p_near.xyz / p_near.w;
+    vec3 r_dir  = normalize(p_far.xyz / p_far.w - r_orig);
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsNoneEXT, 0xFF, r_orig, 0.002, r_dir, 250.0);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            if (passes_alpha_test(rq)) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        return 1.0;
+    }
+    float off_t = rayQueryGetIntersectionTEXT(rq, true);
+    return smoothstep(0.10, 0.28, off_t - hit_t);
+}
+
 void main() {
     ivec2 dst_size = imageSize(u_hdr_out);
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
@@ -237,6 +289,7 @@ void main() {
     vec3 sun_radiance = pcs.scene.sun_color.rgb * pcs.scene.sun_dir_intensity.w;
     int light_count = clamp(int(pcs.scene.screen_params.z + 0.5), 0, 8);
 
+    int shading_style = int(pcs.scene.style_params.x + 0.5);
     vec3 radiance = vec3(0.0);
     vec3 throughput = vec3(1.0);
 
@@ -252,9 +305,14 @@ void main() {
         }
 
         if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
-            vec3 sky_dir = rotate_y(rd, env_rot);
-            float lod = (bounce == 0) ? pcs.scene.ibl_params.y : 1.0;
-            vec3 sky = textureLod(u_prefiltered_env, sky_dir, lod).rgb * env_intensity;
+            vec3 sky;
+            if (shading_style == 2) {
+                sky = eval_genshin_sky(rd, env_intensity);
+            } else {
+                vec3 sky_dir = rotate_y(rd, env_rot);
+                float lod = (bounce == 0) ? pcs.scene.ibl_params.y : 1.0;
+                sky = textureLod(u_prefiltered_env, sky_dir, lod).rgb * env_intensity;
+            }
             radiance += throughput * sky;
             break;
         }
@@ -295,11 +353,14 @@ void main() {
         float roughness = clamp(inst.material_params.x, 0.04, 1.0);
         float emissive = inst.material_params.z;
         int mat_idx = int(inst.material_params.w);
+        bool is_character = (inst.clearcoat_params.z > 0.5);
+        int mat_class = 0;
 
         if (mat_idx >= 0) {
-            GpuMaterial mat = (inst.clearcoat_params.z > 0.5)
-        ? pcs.scene.char_materials.materials[mat_idx]
-        : pcs.scene.materials.materials[mat_idx];
+            GpuMaterial mat = is_character
+                ? pcs.scene.char_materials.materials[mat_idx]
+                : pcs.scene.materials.materials[mat_idx];
+            mat_class = int(mat.mr_ao_emissive.w + 0.5);
             vec4 base_s = mat.base_color_factor;
             if (mat.tex_indices.x != NO_TEXTURE) {
                 base_s *= textureLod(u_bindless_textures[nonuniformEXT(mat.tex_indices.x)], hit_uv, 0.0);
@@ -333,6 +394,86 @@ void main() {
 
         vec3 F0 = mix(vec3(0.04), albedo, metallic);
         float ndotv = max(dot(N, V), 1e-3);
+
+        // =========================================================================
+        // JASONMA HDRP RAY-TRACED TOON SHADING (`shading_style == 2 && is_character`)
+        // Combines noise-free Genshin Material-ID Cel-Shading + SDF-style Face +
+        // RTX Soft Area Sun Shadow + RTX Depth-Rim + Real 1-Bounce RTX Sky/Ground GI!
+        // =========================================================================
+        if (bounce == 0 && shading_style == 2 && is_character) {
+            float thresh = pcs.scene.style_params.y;
+            float feather = max(pcs.scene.style_params.z, 0.015);
+            float rim_str = pcs.scene.style_params.w;
+            float lit_energy = clamp(pcs.scene.sun_dir_intensity.w * 0.28 + env_intensity * 0.16, 0.72, 0.90);
+            vec3 lit_col = albedo * mix(vec3(1.0), pcs.scene.sun_color.rgb, 0.08);
+
+            // Real RTX Silhouette Depth-Rim probe!
+            float rim_px = mix(2.0, 2.8, clamp(rim_str, 0.0, 1.0));
+            float rt_rim = trace_rt_depth_rim(hit_pos, hit_t, sun_dir, pcs.scene.camera_pos.xyz, rim_px);
+
+            // Subtle grazing ink contour for pure Path Tracing mode
+            float ink_edge = (pcs.scene.outline_color_pad.w > 0.5)
+                ? smoothstep(0.18, 0.04, ndotv) * 0.55
+                : 0.0;
+            vec3 ink_col = mix(albedo * 0.34, pcs.scene.outline_color_pad.rgb, 0.25);
+
+            vec3 toon_direct;
+            float gi_weight;
+
+            if (mat_class == 1) {
+                // SDF-style horizontal face shading (ZERO noise, ZERO nose/bang self-shadow!)
+                vec3 horiz_n = normalize(vec3(N.x, 0.0, N.z + 0.45 * (V.z >= 0.0 ? 1.0 : -1.0)));
+                vec3 horiz_l = normalize(vec3(sun_dir.x, 0.0, sun_dir.z));
+                float face_half_l = dot(horiz_n, horiz_l) * 0.5 + 0.5;
+                float face_ramp = smoothstep(0.45, 0.54, face_half_l);
+                vec3 warm_skin_shadow = albedo * vec3(0.95, 0.79, 0.76);
+                toon_direct = mix(warm_skin_shadow, lit_col, face_ramp) * lit_energy
+                    + vec3(1.0, 0.96, 0.90) * rt_rim * rim_str * 0.20;
+                gi_weight = 0.10;
+            } else {
+                // Soft physical sun disk shadow ray via RTX RT Cores
+                vec3 jittered_sun = sample_cone(sun_dir, pcs.pt_params.z * 1.6, rng);
+                float sun_vis = trace_shadow_ray(hit_pos + N * 0.004, jittered_sun, 200.0) ? 0.0 : 1.0;
+
+                float half_l = dot(N, sun_dir) * 0.5 + 0.5;
+                float cel_val = min(half_l, mix(0.70, 1.0, sun_vis));
+                float cel_ramp = smoothstep(thresh - feather, thresh + feather, cel_val);
+
+                vec3 shadow_col = albedo * pcs.scene.shadow_tint_outline.rgb;
+                float term_band = (1.0 - abs(cel_ramp * 2.0 - 1.0)) * (1.0 - metallic);
+                vec3 cel_diff = mix(shadow_col, lit_col, cel_ramp)
+                    + albedo * vec3(0.22, 0.08, 0.04) * term_band * 0.26;
+
+                vec3 cel_spec = vec3(0.0);
+                if (mat_class == 2) {
+                    vec3 H = normalize(V + sun_dir);
+                    vec3 ref_axis = (abs(N.x) < 0.9) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0);
+                    vec3 strand_t = normalize(cross(N, ref_axis) + N * 0.12);
+                    float tdoth = dot(strand_t, H);
+                    float sin_th = sqrt(max(1.0 - tdoth * tdoth, 0.0));
+                    float angel_ring = smoothstep(0.70, 0.84, pow(sin_th, 44.0)) * smoothstep(0.30, 0.68, half_l);
+                    cel_spec = mix(albedo, vec3(1.0, 0.96, 0.88), 0.45) * angel_ring * 0.14;
+                }
+
+                vec3 cel_rim = mix(albedo, vec3(1.0, 0.97, 0.90), 0.65) * rt_rim * rim_str * 0.30;
+                toon_direct = cel_diff * lit_energy + cel_spec + cel_rim;
+                gi_weight = (mat_class == 3 && metallic > 0.45) ? 0.40 : 0.20;
+            }
+
+            radiance += throughput * mix(toon_direct, ink_col, ink_edge);
+
+            // Continue 1 real hardware RT bounce to capture authentic Teyvat sky/meadow GI bounce & metallic reflections!
+            vec3 next_dir = (mat_class == 3 && metallic > 0.45)
+                ? reflect(-V, sample_ggx_half_vector(N, max(roughness, 0.08), rng))
+                : sample_cosine_hemisphere(N, rng);
+            if (dot(N, next_dir) <= 0.0) {
+                break;
+            }
+            throughput *= albedo * gi_weight * (1.0 - ink_edge);
+            ro = hit_pos + N * 0.004;
+            rd = next_dir;
+            continue;
+        }
 
         // Next-Event Estimation: Direct Sun with Soft Physical Disc Shadow Ray!
         vec3 jittered_sun = sample_cone(sun_dir, pcs.pt_params.z, rng);

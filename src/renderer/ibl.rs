@@ -39,6 +39,7 @@ pub struct IblSystem {
     runtime_pool: vk::DescriptorPool,
 
     pub skybox_pipeline: vk::Pipeline,
+    pub skybox_pipeline_msaa: vk::Pipeline,
     pub skybox_layout: vk::PipelineLayout,
 
     irradiance_comp_pipeline: vk::Pipeline,
@@ -244,14 +245,15 @@ impl IblSystem {
             ctx.device.update_descriptor_sets(&writes, &[]);
         }
 
-        let (skybox_pipeline, skybox_layout) =
-            Self::create_skybox_pipeline(&ctx.device, runtime_dsl, color_format)?;
+        let (skybox_pipeline, skybox_pipeline_msaa, skybox_layout) =
+            Self::create_skybox_pipelines(&ctx.device, runtime_dsl, color_format)?;
 
         Ok(Self {
             runtime_dsl,
             runtime_set,
             runtime_pool,
             skybox_pipeline,
+            skybox_pipeline_msaa,
             skybox_layout,
             irradiance_comp_pipeline,
             irradiance_comp_layout,
@@ -1012,11 +1014,11 @@ impl IblSystem {
         res
     }
 
-    fn create_skybox_pipeline(
+    fn create_skybox_pipelines(
         device: &ash::Device,
         runtime_dsl: vk::DescriptorSetLayout,
         color_format: vk::Format,
-    ) -> Result<(vk::Pipeline, vk::PipelineLayout)> {
+    ) -> Result<(vk::Pipeline, vk::Pipeline, vk::PipelineLayout)> {
         let vert_module = load_shader_module(device, "skybox.vert.spv")?;
         let frag_module = match load_shader_module(device, "skybox.frag.spv") {
             Ok(m) => m,
@@ -1027,7 +1029,7 @@ impl IblSystem {
             }
         };
 
-        let res = (|| -> Result<(vk::Pipeline, vk::PipelineLayout)> {
+        let res = (|| -> Result<(vk::Pipeline, vk::Pipeline, vk::PipelineLayout)> {
             let pc_range = vk::PushConstantRange {
                 stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                 offset: 0,
@@ -1066,8 +1068,10 @@ impl IblSystem {
                 .line_width(1.0)
                 .cull_mode(vk::CullModeFlags::NONE);
 
-            let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
+            let multisampling_1x = vk::PipelineMultisampleStateCreateInfo::default()
                 .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let multisampling_4x = vk::PipelineMultisampleStateCreateInfo::default()
+                .rasterization_samples(vk::SampleCountFlags::TYPE_4);
 
             // Early-Z tested at `z = 1.0` (`LESS_OR_EQUAL`), `depth_write = false`!
             let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
@@ -1085,35 +1089,48 @@ impl IblSystem {
                 .color_attachment_formats(std::slice::from_ref(&color_format))
                 .depth_attachment_format(DepthTarget::FORMAT);
 
-            let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+            let pipeline_info_1x = vk::GraphicsPipelineCreateInfo::default()
                 .stages(&stages)
                 .vertex_input_state(&vertex_input)
                 .input_assembly_state(&input_assembly)
                 .viewport_state(&viewport_state)
                 .rasterization_state(&rasterizer)
-                .multisample_state(&multisampling)
+                .multisample_state(&multisampling_1x)
                 .depth_stencil_state(&depth_stencil)
                 .color_blend_state(&color_blending)
                 .dynamic_state(&dynamic_state)
                 .layout(layout)
                 .push_next(&mut rendering_info);
 
+            let mut rendering_info_4x = vk::PipelineRenderingCreateInfo::default()
+                .color_attachment_formats(std::slice::from_ref(&color_format))
+                .depth_attachment_format(DepthTarget::FORMAT);
+            let pipeline_info_4x = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&input_assembly)
+                .viewport_state(&viewport_state)
+                .rasterization_state(&rasterizer)
+                .multisample_state(&multisampling_4x)
+                .depth_stencil_state(&depth_stencil)
+                .color_blend_state(&color_blending)
+                .dynamic_state(&dynamic_state)
+                .layout(layout)
+                .push_next(&mut rendering_info_4x);
+
+            let infos = [pipeline_info_1x, pipeline_info_4x];
             // SAFETY: Valid pointers and Dynamic Rendering attachments.
-            let pipeline = match unsafe {
-                device.create_graphics_pipelines(
-                    vk::PipelineCache::null(),
-                    std::slice::from_ref(&pipeline_info),
-                    None,
-                )
+            let (pipe_1x, pipe_4x) = match unsafe {
+                device.create_graphics_pipelines(vk::PipelineCache::null(), &infos, None)
             } {
-                Ok(pipes) => pipes[0],
+                Ok(pipes) => (pipes[0], pipes[1]),
                 Err((_, err)) => {
                     // SAFETY: Clean up `layout`.
                     unsafe { device.destroy_pipeline_layout(layout, None) };
                     return Err(err).context("failed to compile skybox VkPipeline");
                 }
             };
-            Ok((pipeline, layout))
+            Ok((pipe_1x, pipe_4x, layout))
         })();
 
         // SAFETY: Shader modules no longer needed.
@@ -1270,6 +1287,7 @@ impl IblSystem {
             Self::destroy_gpu_image(device, allocator, &mut self.prefiltered_cube);
 
             device.destroy_pipeline(self.skybox_pipeline, None);
+            device.destroy_pipeline(self.skybox_pipeline_msaa, None);
             device.destroy_pipeline_layout(self.skybox_layout, None);
             device.destroy_pipeline(self.irradiance_comp_pipeline, None);
             device.destroy_pipeline_layout(self.irradiance_comp_layout, None);

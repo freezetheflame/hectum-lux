@@ -106,6 +106,7 @@ impl GraphicsPipeline {
         bindless_set_layout: vk::DescriptorSetLayout,
         rt_set_layout: vk::DescriptorSetLayout,
         cull_mode: vk::CullModeFlags,
+        samples: vk::SampleCountFlags,
     ) -> Result<Self> {
         let vert_module = load_shader_module(device, "mesh3d.vert.spv")?;
         let frag_module = match load_shader_module(device, "mesh3d.frag.spv") {
@@ -128,6 +129,7 @@ impl GraphicsPipeline {
             bindless_set_layout,
             rt_set_layout,
             cull_mode,
+            samples,
         );
 
         // SAFETY: `VkShaderModule`s are no longer needed once `VkPipeline` compilation finishes.
@@ -149,6 +151,7 @@ impl GraphicsPipeline {
         ssao_set_layout: vk::DescriptorSetLayout,
         bindless_set_layout: vk::DescriptorSetLayout,
         rt_set_layout: vk::DescriptorSetLayout,
+        samples: vk::SampleCountFlags,
     ) -> Result<Self> {
         let vert_module = load_shader_module(device, "outline.vert.spv")?;
         let frag_module = match load_shader_module(device, "outline.frag.spv") {
@@ -171,6 +174,7 @@ impl GraphicsPipeline {
             bindless_set_layout,
             rt_set_layout,
             vk::CullModeFlags::FRONT,
+            samples,
         );
 
         // SAFETY: Shader modules are no longer needed once `VkPipeline` compilation finishes.
@@ -194,6 +198,7 @@ impl GraphicsPipeline {
         bindless_set_layout: vk::DescriptorSetLayout,
         rt_set_layout: vk::DescriptorSetLayout,
         cull_mode: vk::CullModeFlags,
+        samples: vk::SampleCountFlags,
     ) -> Result<Self> {
         let push_constant_range = vk::PushConstantRange {
             stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
@@ -250,7 +255,7 @@ impl GraphicsPipeline {
 
         let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
             .sample_shading_enable(false)
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            .rasterization_samples(samples);
 
         let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(true)

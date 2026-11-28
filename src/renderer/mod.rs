@@ -98,8 +98,11 @@ pub struct UiFramePayload<'a> {
 /// High-level safe Vulkan 1.3 3D + Hardware Ray Tracing / Path Tracing + Bindless glTF + HDR Bloom + IBL + SSAO + UI renderer.
 pub struct Renderer {
     mesh_pipeline: GraphicsPipeline,
+    mesh_pipeline_msaa: GraphicsPipeline,
     gltf_pipeline: GraphicsPipeline,
+    gltf_pipeline_msaa: GraphicsPipeline,
     outline_pipeline: GraphicsPipeline,
+    outline_pipeline_msaa: GraphicsPipeline,
     rt: RayTracingSystem,
     postprocess: PostProcessSystem,
     textures: BindlessTexturePool,
@@ -112,7 +115,10 @@ pub struct Renderer {
     meshes: HashMap<PrimitiveKind, GpuMesh>,
     scene_buffers: Vec<GpuBuffer>,
     depth: DepthTarget,
+    msaa_depth: DepthTarget,
     swapchain: SwapchainState,
+    render_extent: vk::Extent2D,
+    last_render_scale: f32,
     frame_sync: FrameSync,
     allocator: ManuallyDrop<Allocator>,
     ctx: VulkanContext,
@@ -151,6 +157,7 @@ impl Renderer {
         struct InitializedSubsystems {
             swapchain: SwapchainState,
             depth: DepthTarget,
+            msaa_depth: DepthTarget,
             frame_sync: FrameSync,
             scene_buffers: Vec<GpuBuffer>,
             shadow: ShadowSystem,
@@ -160,14 +167,23 @@ impl Renderer {
             postprocess: PostProcessSystem,
             rt: RayTracingSystem,
             mesh_pipeline: GraphicsPipeline,
+            mesh_pipeline_msaa: GraphicsPipeline,
             gltf_pipeline: GraphicsPipeline,
+            gltf_pipeline_msaa: GraphicsPipeline,
             outline_pipeline: GraphicsPipeline,
+            outline_pipeline_msaa: GraphicsPipeline,
             egui_renderer: EguiRenderer,
         }
 
         let init_result = (|| -> Result<InitializedSubsystems> {
             let swapchain = SwapchainState::new(&ctx, width, height)?;
             let depth = DepthTarget::new(&ctx.device, &mut allocator, swapchain.extent)?;
+            let msaa_depth = DepthTarget::new_with_samples(
+                &ctx.device,
+                &mut allocator,
+                swapchain.extent,
+                vk::SampleCountFlags::TYPE_4,
+            )?;
             let frame_sync =
                 FrameSync::new(&ctx.device, ctx.queue_family_index, swapchain.images.len())?;
 
@@ -218,6 +234,18 @@ impl Renderer {
                 textures.descriptor_set_layout,
                 rt.rt_set_layout,
                 vk::CullModeFlags::BACK,
+                vk::SampleCountFlags::TYPE_1,
+            )?;
+            let mesh_pipeline_msaa = GraphicsPipeline::new_mesh3d(
+                &ctx.device,
+                PostProcessSystem::HDR_FORMAT,
+                shadow.descriptor_set_layout,
+                ibl.runtime_dsl,
+                ssao.runtime_dsl,
+                textures.descriptor_set_layout,
+                rt.rt_set_layout,
+                vk::CullModeFlags::BACK,
+                vk::SampleCountFlags::TYPE_4,
             )?;
             let gltf_pipeline = GraphicsPipeline::new_mesh3d(
                 &ctx.device,
@@ -228,6 +256,18 @@ impl Renderer {
                 textures.descriptor_set_layout,
                 rt.rt_set_layout,
                 vk::CullModeFlags::NONE,
+                vk::SampleCountFlags::TYPE_1,
+            )?;
+            let gltf_pipeline_msaa = GraphicsPipeline::new_mesh3d(
+                &ctx.device,
+                PostProcessSystem::HDR_FORMAT,
+                shadow.descriptor_set_layout,
+                ibl.runtime_dsl,
+                ssao.runtime_dsl,
+                textures.descriptor_set_layout,
+                rt.rt_set_layout,
+                vk::CullModeFlags::NONE,
+                vk::SampleCountFlags::TYPE_4,
             )?;
             let outline_pipeline = GraphicsPipeline::new_outline(
                 &ctx.device,
@@ -237,12 +277,24 @@ impl Renderer {
                 ssao.runtime_dsl,
                 textures.descriptor_set_layout,
                 rt.rt_set_layout,
+                vk::SampleCountFlags::TYPE_1,
+            )?;
+            let outline_pipeline_msaa = GraphicsPipeline::new_outline(
+                &ctx.device,
+                PostProcessSystem::HDR_FORMAT,
+                shadow.descriptor_set_layout,
+                ibl.runtime_dsl,
+                ssao.runtime_dsl,
+                textures.descriptor_set_layout,
+                rt.rt_set_layout,
+                vk::SampleCountFlags::TYPE_4,
             )?;
             let egui_renderer = EguiRenderer::new(&ctx, &mut allocator, swapchain.format)?;
 
             Ok(InitializedSubsystems {
                 swapchain,
                 depth,
+                msaa_depth,
                 frame_sync,
                 scene_buffers,
                 shadow,
@@ -252,39 +304,51 @@ impl Renderer {
                 postprocess,
                 rt,
                 mesh_pipeline,
+                mesh_pipeline_msaa,
                 gltf_pipeline,
+                gltf_pipeline_msaa,
                 outline_pipeline,
+                outline_pipeline_msaa,
                 egui_renderer,
             })
         })();
 
         match init_result {
-            Ok(sub) => Ok(Self {
-                mesh_pipeline: sub.mesh_pipeline,
-                gltf_pipeline: sub.gltf_pipeline,
-                outline_pipeline: sub.outline_pipeline,
-                rt: sub.rt,
-                postprocess: sub.postprocess,
-                textures: sub.textures,
-                gltf_scene: None,
-                char_gltf: None,
-                ssao: sub.ssao,
-                ibl: sub.ibl,
-                shadow: sub.shadow,
-                egui_renderer: sub.egui_renderer,
-                meshes: HashMap::new(),
-                scene_buffers: sub.scene_buffers,
-                depth: sub.depth,
-                swapchain: sub.swapchain,
-                frame_sync: sub.frame_sync,
-                allocator: ManuallyDrop::new(allocator),
-                ctx,
-                framebuffer_resized: false,
-                rendered_frames: 0,
-                last_cull_stats: None,
-                last_tlas_hash: 0,
-                last_pt_state_hash: 0,
-            }),
+            Ok(sub) => {
+                let render_extent = sub.swapchain.extent;
+                Ok(Self {
+                    mesh_pipeline: sub.mesh_pipeline,
+                    mesh_pipeline_msaa: sub.mesh_pipeline_msaa,
+                    gltf_pipeline: sub.gltf_pipeline,
+                    gltf_pipeline_msaa: sub.gltf_pipeline_msaa,
+                    outline_pipeline: sub.outline_pipeline,
+                    outline_pipeline_msaa: sub.outline_pipeline_msaa,
+                    rt: sub.rt,
+                    postprocess: sub.postprocess,
+                    textures: sub.textures,
+                    gltf_scene: None,
+                    char_gltf: None,
+                    ssao: sub.ssao,
+                    ibl: sub.ibl,
+                    shadow: sub.shadow,
+                    egui_renderer: sub.egui_renderer,
+                    meshes: HashMap::new(),
+                    scene_buffers: sub.scene_buffers,
+                    depth: sub.depth,
+                    msaa_depth: sub.msaa_depth,
+                    swapchain: sub.swapchain,
+                    render_extent,
+                    last_render_scale: 1.0,
+                    frame_sync: sub.frame_sync,
+                    allocator: ManuallyDrop::new(allocator),
+                    ctx,
+                    framebuffer_resized: false,
+                    rendered_frames: 0,
+                    last_cull_stats: None,
+                    last_tlas_hash: 0,
+                    last_pt_state_hash: 0,
+                })
+            }
             Err(err) => {
                 // SAFETY: Initialization aborted; clean up device and instance.
                 unsafe {
@@ -882,6 +946,17 @@ impl Renderer {
             )
         };
 
+        // Apply dynamic Render Scale (1.0x / 1.25x / 1.5x SSAA super-sampling) cleanly before acquiring swapchain!
+        let scale = scene.post_process.render_scale.clamp(0.75, 2.0);
+        let desired_render_extent = vk::Extent2D {
+            width: ((self.swapchain.extent.width as f32 * scale).round() as u32).max(1),
+            height: ((self.swapchain.extent.height as f32 * scale).round() as u32).max(1),
+        };
+        if desired_render_extent != self.render_extent {
+            self.last_render_scale = scale;
+            self.resize_render_targets(desired_render_extent)?;
+        }
+
         let (image_index, acquire_suboptimal) = match acquire_result {
             Ok(pair) => pair,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
@@ -916,8 +991,8 @@ impl Renderer {
             0.0
         };
 
-        let inv_w = 1.0 / self.swapchain.extent.width.max(1) as f32;
-        let inv_h = 1.0 / self.swapchain.extent.height.max(1) as f32;
+        let inv_w = 1.0 / self.render_extent.width.max(1) as f32;
+        let inv_h = 1.0 / self.render_extent.height.max(1) as f32;
         let gltf_materials_addr = self
             .active_gltf_scene(scene)
             .map_or(0, |g| g.materials_addr);
@@ -1006,6 +1081,18 @@ impl Renderer {
             }
             scene.environment.preset.hash(&mut pt_hasher);
             scene.post_process.pt_max_bounces.hash(&mut pt_hasher);
+            scene.style.shading_style.hash(&mut pt_hasher);
+            scene.style.outline_enabled.hash(&mut pt_hasher);
+            for f in [
+                scene.style.toon_threshold,
+                scene.style.toon_feather,
+                scene.style.rim_strength,
+                scene.style.shadow_tint[0],
+                scene.style.shadow_tint[1],
+                scene.style.shadow_tint[2],
+            ] {
+                f.to_bits().hash(&mut pt_hasher);
+            }
             let pt_hash = pt_hasher.finish();
             if pt_hash != self.last_pt_state_hash {
                 self.rt.reset_accumulation();
@@ -1070,13 +1157,19 @@ impl Renderer {
                 scene.style.shadow_tint[0],
                 scene.style.shadow_tint[1],
                 scene.style.shadow_tint[2],
-                scene.style.outline_width_px,
+                scene.style.outline_width_px * self.last_render_scale,
             ],
             outline_color_pad: [
                 scene.style.outline_color[0],
                 scene.style.outline_color[1],
                 scene.style.outline_color[2],
-                if scene.style.outline_enabled { 1.0 } else { 0.0 },
+                if !scene.style.outline_enabled {
+                    0.0
+                } else if scene.style.soft_face_outline {
+                    2.0
+                } else {
+                    1.0
+                },
             ],
         };
         self.scene_buffers[frame_idx].write_slice(std::slice::from_ref(&scene_gpu))?;
@@ -1233,15 +1326,15 @@ impl Renderer {
 
         let viewport_3d = vk::Viewport {
             x: 0.0,
-            y: self.swapchain.extent.height as f32,
-            width: self.swapchain.extent.width as f32,
-            height: -(self.swapchain.extent.height as f32),
+            y: self.render_extent.height as f32,
+            width: self.render_extent.width as f32,
+            height: -(self.render_extent.height as f32),
             min_depth: 0.0,
             max_depth: 1.0,
         };
         let scissor_3d = vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
-            extent: self.swapchain.extent,
+            extent: self.render_extent,
         };
 
         let prepass_depth_attachment = vk::RenderingAttachmentInfo::default()
@@ -1473,8 +1566,30 @@ impl Renderer {
         self.ssao
             .record_compute_pass(&self.ctx.device, cmd, self.depth.image, &ssao_pcs);
 
-        // --- PASS 1: 3D Lit HDR Scene (`R16G16B16A16_SFLOAT`) + Skybox ---
-        let pass1_barriers = [
+        // --- PASS 1: 3D Lit HDR Scene (`R16G16B16A16_SFLOAT`, optional Hardware 4x MSAA Resolve) + Skybox ---
+        let use_msaa = scene.post_process.msaa_4x;
+        let active_mesh_pipe = if use_msaa {
+            &self.mesh_pipeline_msaa
+        } else {
+            &self.mesh_pipeline
+        };
+        let active_gltf_pipe = if use_msaa {
+            &self.gltf_pipeline_msaa
+        } else {
+            &self.gltf_pipeline
+        };
+        let active_outline_pipe = if use_msaa {
+            &self.outline_pipeline_msaa
+        } else {
+            &self.outline_pipeline
+        };
+        let active_skybox_pipe = if use_msaa {
+            self.ibl.skybox_pipeline_msaa
+        } else {
+            self.ibl.skybox_pipeline
+        };
+
+        let mut pass1_barriers = vec![
             vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(
                     vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
@@ -1497,23 +1612,77 @@ impl Renderer {
                 .image(self.postprocess.hdr_image())
                 .subresource_range(color_subresource),
         ];
+        if use_msaa {
+            pass1_barriers.push(
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .src_access_mask(vk::AccessFlags2::NONE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .image(self.postprocess.hdr_msaa_image())
+                    .subresource_range(color_subresource),
+            );
+            pass1_barriers.push(
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(
+                        vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                    )
+                    .src_access_mask(vk::AccessFlags2::NONE)
+                    .dst_stage_mask(
+                        vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                    )
+                    .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                    .image(self.msaa_depth.image)
+                    .subresource_range(depth_subresource),
+            );
+        }
 
-        let color_attachment = vk::RenderingAttachmentInfo::default()
-            .image_view(self.postprocess.hdr_view())
-            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .clear_value(vk::ClearValue {
-                color: vk::ClearColorValue {
-                    float32: scene.clear_color_linear,
-                },
-            });
+        let color_attachment = if use_msaa {
+            vk::RenderingAttachmentInfo::default()
+                .image_view(self.postprocess.hdr_msaa_view())
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .resolve_mode(vk::ResolveModeFlags::AVERAGE)
+                .resolve_image_view(self.postprocess.hdr_view())
+                .resolve_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .clear_value(vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: scene.clear_color_linear,
+                    },
+                })
+        } else {
+            vk::RenderingAttachmentInfo::default()
+                .image_view(self.postprocess.hdr_view())
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: scene.clear_color_linear,
+                    },
+                })
+        };
 
         let depth_attachment = vk::RenderingAttachmentInfo::default()
-            .image_view(self.depth.view)
+            .image_view(if use_msaa {
+                self.msaa_depth.view
+            } else {
+                self.depth.view
+            })
             .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
             .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::STORE)
+            .store_op(if use_msaa {
+                vk::AttachmentStoreOp::DONT_CARE
+            } else {
+                vk::AttachmentStoreOp::STORE
+            })
             .clear_value(vk::ClearValue {
                 depth_stencil: vk::ClearDepthStencilValue {
                     depth: 1.0,
@@ -1546,12 +1715,12 @@ impl Renderer {
             self.ctx.device.cmd_bind_pipeline(
                 cmd,
                 vk::PipelineBindPoint::GRAPHICS,
-                self.mesh_pipeline.pipeline,
+                active_mesh_pipe.pipeline,
             );
             self.ctx.device.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::GRAPHICS,
-                self.mesh_pipeline.layout,
+                active_mesh_pipe.layout,
                 0,
                 &sets_3d,
                 &[],
@@ -1595,7 +1764,7 @@ impl Renderer {
                 );
                 self.ctx.device.cmd_push_constants(
                     cmd,
-                    self.mesh_pipeline.layout,
+                    active_mesh_pipe.layout,
                     vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                     0,
                     bytemuck::bytes_of(&pcs),
@@ -1609,12 +1778,12 @@ impl Renderer {
                 self.ctx.device.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
-                    self.gltf_pipeline.pipeline,
+                    active_gltf_pipe.pipeline,
                 );
                 self.ctx.device.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
-                    self.gltf_pipeline.layout,
+                    active_gltf_pipe.layout,
                     0,
                     &sets_3d,
                     &[],
@@ -1652,12 +1821,12 @@ impl Renderer {
                 self.ctx.device.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
-                    self.gltf_pipeline.pipeline,
+                    active_gltf_pipe.pipeline,
                 );
                 self.ctx.device.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
-                    self.gltf_pipeline.layout,
+                    active_gltf_pipe.layout,
                     0,
                     &sets_3d,
                     &[],
@@ -1698,12 +1867,12 @@ impl Renderer {
                 self.ctx.device.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
-                    self.outline_pipeline.pipeline,
+                    active_outline_pipe.pipeline,
                 );
                 self.ctx.device.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
-                    self.outline_pipeline.layout,
+                    active_outline_pipe.layout,
                     0,
                     &sets_3d,
                     &[],
@@ -1802,7 +1971,7 @@ impl Renderer {
                 self.ctx.device.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
-                    self.ibl.skybox_pipeline,
+                    active_skybox_pipe,
                 );
                 self.ctx.device.cmd_bind_descriptor_sets(
                     cmd,
@@ -1847,7 +2016,7 @@ impl Renderer {
             } else {
                 scene.debug_view.shader_id()
             },
-            scene.style.shading_style == crate::scene::ShadingStyle::GenshinToon && !use_path_tracing,
+            scene.style.shading_style == crate::scene::ShadingStyle::GenshinToon,
         );
 
         // --- PASS 2: Studio UI Overlay Dynamic Rendering ---
@@ -1989,6 +2158,43 @@ impl Renderer {
         Ok(())
     }
 
+    fn resize_render_targets(&mut self, extent: vk::Extent2D) -> Result<()> {
+        // SAFETY: Wait until all queues are idle before retiring depth, SSAO, HDR, and RT targets.
+        unsafe {
+            self.ctx.device.device_wait_idle()?;
+        }
+        self.depth
+            .recreate(&self.ctx.device, &mut self.allocator, extent)?;
+        self.msaa_depth.recreate_with_samples(
+            &self.ctx.device,
+            &mut self.allocator,
+            extent,
+            vk::SampleCountFlags::TYPE_4,
+        )?;
+        self.ssao.resize(
+            &self.ctx.device,
+            &mut self.allocator,
+            extent,
+            self.depth.view,
+        )?;
+        self.postprocess.resize(
+            &self.ctx.device,
+            &mut self.allocator,
+            extent,
+            self.depth.view,
+        )?;
+        self.rt.resize(
+            &self.ctx.device,
+            &mut self.allocator,
+            extent,
+            self.postprocess.hdr_view(),
+        )?;
+        self.render_extent = extent;
+        self.rt.reset_accumulation();
+        self.last_pt_state_hash = 0;
+        Ok(())
+    }
+
     fn recreate_swapchain(&mut self, width: u32, height: u32) -> Result<()> {
         if width == 0 || height == 0 {
             return Ok(());
@@ -1999,26 +2205,13 @@ impl Renderer {
         }
         let prev_format = self.swapchain.format;
         self.swapchain.recreate(&self.ctx, width, height)?;
-        self.depth
-            .recreate(&self.ctx.device, &mut self.allocator, self.swapchain.extent)?;
-        self.ssao.resize(
-            &self.ctx.device,
-            &mut self.allocator,
-            self.swapchain.extent,
-            self.depth.view,
-        )?;
-        self.postprocess.resize(
-            &self.ctx.device,
-            &mut self.allocator,
-            self.swapchain.extent,
-            self.depth.view,
-        )?;
-        self.rt.resize(
-            &self.ctx.device,
-            &mut self.allocator,
-            self.swapchain.extent,
-            self.postprocess.hdr_view(),
-        )?;
+        let scaled = vk::Extent2D {
+            width: ((self.swapchain.extent.width as f32 * self.last_render_scale).round() as u32)
+                .max(1),
+            height: ((self.swapchain.extent.height as f32 * self.last_render_scale).round() as u32)
+                .max(1),
+        };
+        self.resize_render_targets(scaled)?;
         self.frame_sync
             .recreate_present_semaphores(&self.ctx.device, self.swapchain.images.len())?;
 
@@ -2039,8 +2232,11 @@ impl Drop for Renderer {
         unsafe {
             let _ = self.ctx.device.device_wait_idle();
             self.mesh_pipeline.destroy(&self.ctx.device);
+            self.mesh_pipeline_msaa.destroy(&self.ctx.device);
             self.gltf_pipeline.destroy(&self.ctx.device);
+            self.gltf_pipeline_msaa.destroy(&self.ctx.device);
             self.outline_pipeline.destroy(&self.ctx.device);
+            self.outline_pipeline_msaa.destroy(&self.ctx.device);
             self.rt.destroy(&self.ctx, &mut self.allocator);
             self.postprocess
                 .destroy(&self.ctx.device, &mut self.allocator);
@@ -2069,6 +2265,8 @@ impl Drop for Renderer {
                 buf.destroy(&self.ctx.device, &mut self.allocator);
             }
             self.depth.destroy(&self.ctx.device, &mut self.allocator);
+            self.msaa_depth
+                .destroy(&self.ctx.device, &mut self.allocator);
             self.frame_sync.destroy(&self.ctx.device);
             self.swapchain.destroy(&self.ctx.device);
             ManuallyDrop::drop(&mut self.allocator);

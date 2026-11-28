@@ -303,6 +303,16 @@ pub struct PostProcessConfig {
     /// Camera Depth-of-Field bokeh blur strength (`0.0 .. 1.0`).
     #[serde(default)]
     pub dof_strength: f32,
+    /// Toggleable Hardware 4x MSAA on the main 3D forward Dynamic Rendering pass.
+    #[serde(default = "default_true")]
+    pub msaa_4x: bool,
+    /// Internal HDR render resolution multiplier (`1.0` = Native, `1.25` / `1.5` = SSAA Super-Sampling).
+    #[serde(default = "default_render_scale")]
+    pub render_scale: f32,
+}
+
+fn default_render_scale() -> f32 {
+    1.0
 }
 
 fn default_pt_bounces() -> u32 {
@@ -327,6 +337,8 @@ impl Default for PostProcessConfig {
             pt_max_bounces: 4,
             vignette: 0.25,
             dof_strength: 0.0,
+            msaa_4x: true,
+            render_scale: 1.0,
         }
     }
 }
@@ -377,6 +389,9 @@ impl ShadingStyle {
 pub struct StyleConfig {
     pub shading_style: ShadingStyle,
     pub outline_enabled: bool,
+    /// When `true`, skips dark outer lineart on Face/Skin (`mat_class == 1`) for a clean, soft anime look.
+    #[serde(default = "default_true")]
+    pub soft_face_outline: bool,
     pub outline_width_px: f32,
     pub outline_color: [f32; 3],
     pub toon_threshold: f32,
@@ -390,6 +405,7 @@ impl Default for StyleConfig {
         Self {
             shading_style: ShadingStyle::RealisticPbr,
             outline_enabled: false,
+            soft_face_outline: true,
             outline_width_px: 1.6,
             outline_color: [0.06, 0.04, 0.08],
             toon_threshold: 0.48,
@@ -528,8 +544,10 @@ impl SceneConfig {
                 rt_shadows: true,
                 path_tracing: false,
                 pt_max_bounces: 4,
-                vignette: 0.14,
-                dof_strength: 0.28,
+                vignette: 0.10,
+                dof_strength: 0.0,
+                msaa_4x: true,
+                render_scale: 1.0,
             },
             style,
             pose: PoseConfig {
@@ -615,6 +633,8 @@ impl SceneConfig {
                 pt_max_bounces: 4,
                 vignette: 0.34,
                 dof_strength: 0.36,
+                msaa_4x: true,
+                render_scale: 1.0,
             },
             style,
             pose: PoseConfig {
@@ -753,6 +773,8 @@ impl SceneConfig {
                 pt_max_bounces: 4,
                 vignette: 0.30,
                 dof_strength: 0.25,
+                msaa_4x: true,
+                render_scale: 1.0,
             },
             style,
             pose: PoseConfig::default(),

@@ -90,21 +90,31 @@ void main() {
         return;
     }
 
-    // Optional Camera Depth-of-Field (8-tap bokeh disc blur outside focal plane)
+    // Optional Camera Depth-of-Field (8-tap depth-aware bokeh disc blur with wide sharp focal band)
     float dof_strength = pcs.lens_params.y * pcs.lens_params.w;
     if (dof_strength > 0.01) {
         float raw_z = textureLod(u_depth, v_uv, 0.0).r;
         float dist = linearize_depth(raw_z);
         float focus_dist = max(pcs.lens_params.z, 0.5);
-        float coc = clamp(abs(dist - focus_dist) / max(focus_dist * 0.75, 0.6), 0.0, 1.0) * dof_strength;
+        // Wide focal dead-zone (`±0.75m` or `±30%` of focus_dist) keeps the entire character 100% razor-sharp!
+        float focal_deadzone = max(focus_dist * 0.30, 0.75);
+        float blur_dist = max(abs(dist - focus_dist) - focal_deadzone, 0.0);
+        float coc = clamp(blur_dist / max(focus_dist * 0.85, 1.0), 0.0, 1.0) * dof_strength;
         if (coc > 0.02) {
             vec2 texel = 1.0 / vec2(textureSize(u_hdr_scene, 0));
             vec2 radius = texel * (coc * 6.5);
             vec3 acc = hdr;
+            float w_sum = 1.0;
             for (int i = 0; i < 8; ++i) {
-                acc += textureLod(u_hdr_scene, v_uv + BOKEH_8[i] * radius, 0.0).rgb;
+                vec2 suv = clamp(v_uv + BOKEH_8[i] * radius, vec2(0.0), vec2(1.0));
+                float s_dist = linearize_depth(textureLod(u_depth, suv, 0.0).r);
+                // Reject sharp in-focus foreground taps so character silhouettes never bleed into background blur!
+                float s_blur = max(abs(s_dist - focus_dist) - focal_deadzone, 0.0);
+                float w = (s_dist >= dist - 0.15 || s_blur > 0.05) ? 1.0 : 0.0;
+                acc += textureLod(u_hdr_scene, suv, 0.0).rgb * w;
+                w_sum += w;
             }
-            hdr = acc / 9.0;
+            hdr = acc / w_sum;
         }
     }
 

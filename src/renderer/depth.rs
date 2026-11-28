@@ -18,7 +18,21 @@ impl DepthTarget {
         allocator: &mut Allocator,
         extent: vk::Extent2D,
     ) -> Result<Self> {
+        Self::new_with_samples(device, allocator, extent, vk::SampleCountFlags::TYPE_1)
+    }
+
+    pub fn new_with_samples(
+        device: &ash::Device,
+        allocator: &mut Allocator,
+        extent: vk::Extent2D,
+        samples: vk::SampleCountFlags,
+    ) -> Result<Self> {
         let format = Self::FORMAT;
+        let usage = if samples == vk::SampleCountFlags::TYPE_1 {
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED
+        } else {
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+        };
         let image_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
@@ -29,11 +43,9 @@ impl DepthTarget {
             })
             .mip_levels(1)
             .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
+            .samples(samples)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(
-                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
-            )
+            .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
 
@@ -105,11 +117,21 @@ impl DepthTarget {
         allocator: &mut Allocator,
         extent: vk::Extent2D,
     ) -> Result<()> {
+        self.recreate_with_samples(device, allocator, extent, vk::SampleCountFlags::TYPE_1)
+    }
+
+    pub fn recreate_with_samples(
+        &mut self,
+        device: &ash::Device,
+        allocator: &mut Allocator,
+        extent: vk::Extent2D,
+        samples: vk::SampleCountFlags,
+    ) -> Result<()> {
         // SAFETY: Caller waited for `device_wait_idle()` before swapchain/depth recreation.
         unsafe {
             self.destroy(device, allocator);
         }
-        *self = Self::new(device, allocator, extent)?;
+        *self = Self::new_with_samples(device, allocator, extent, samples)?;
         Ok(())
     }
 

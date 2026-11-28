@@ -56,11 +56,20 @@ layout(location = 0) out vec4 out_color;
 void main() {
     vec3 albedo = pcs.base_color_metallic.rgb;
     int gltf_mat_idx = int(pcs.clearcoat_params.z);
+    int mat_class = 0;
 
     if (gltf_mat_idx >= 0) {
         GpuMaterial mat = (pcs.clearcoat_params.w > 0.5)
             ? pcs.scene.char_materials.materials[gltf_mat_idx]
             : pcs.scene.materials.materials[gltf_mat_idx];
+        mat_class = int(mat.mr_ao_emissive.w + 0.5);
+
+        // Soft Face-Free Outline Mode (`outline_color_pad.w > 1.5`):
+        // Never draw a harsh dark sticker border around the character's face/skin!
+        if (pcs.scene.outline_color_pad.w > 1.5 && mat_class == 1) {
+            discard;
+        }
+
         vec4 base_sample = mat.base_color_factor;
         if (mat.tex_indices.x != NO_TEXTURE) {
             base_sample *= texture(u_bindless_textures[nonuniformEXT(mat.tex_indices.x)], v_uv);
@@ -72,8 +81,9 @@ void main() {
         albedo = base_sample.rgb;
     }
 
-    // Authentic Genshin-style delicate colored lineart: mostly darkened surface albedo with warm ink hint
+    // Soft anime colored lineart: naturally blends with surface albedo instead of harsh black!
     vec3 ink_tint = pcs.scene.outline_color_pad.rgb;
-    vec3 ink_color = mix(albedo * 0.34, ink_tint, 0.25);
+    float darken = (pcs.scene.outline_color_pad.w > 1.5) ? 0.48 : 0.34;
+    vec3 ink_color = mix(albedo * darken, ink_tint, 0.18);
     out_color = vec4(ink_color, 1.0);
 }

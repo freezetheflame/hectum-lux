@@ -45,6 +45,24 @@ impl Rgba16Image {
         extent: vk::Extent2D,
         usage: vk::ImageUsageFlags,
     ) -> Result<Self> {
+        Self::new_with_samples(
+            device,
+            allocator,
+            name,
+            extent,
+            usage,
+            vk::SampleCountFlags::TYPE_1,
+        )
+    }
+
+    fn new_with_samples(
+        device: &ash::Device,
+        allocator: &mut Allocator,
+        name: &str,
+        extent: vk::Extent2D,
+        usage: vk::ImageUsageFlags,
+        samples: vk::SampleCountFlags,
+    ) -> Result<Self> {
         let safe_extent = vk::Extent2D {
             width: extent.width.max(1),
             height: extent.height.max(1),
@@ -59,7 +77,7 @@ impl Rgba16Image {
             })
             .mip_levels(1)
             .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
+            .samples(samples)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
@@ -143,9 +161,10 @@ impl Rgba16Image {
     }
 }
 
-/// Real-Time HDR (`R16G16B16A16_SFLOAT`) + Dual-Pass Compute Gaussian Bloom + ACES Tonemap pipeline.
+/// Real-Time HDR (`R16G16B16A16_SFLOAT`) + 4x MSAA Resolve + Compute Gaussian Bloom + ACES/GT Tonemap pipeline.
 pub struct PostProcessSystem {
     hdr_scene: Rgba16Image,
+    hdr_msaa: Rgba16Image,
     bloom_a: Rgba16Image,
     bloom_b: Rgba16Image,
     sampler: vk::Sampler,
@@ -187,6 +206,14 @@ impl PostProcessSystem {
             vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::SAMPLED
                 | vk::ImageUsageFlags::STORAGE,
+        )?;
+        let hdr_msaa = Rgba16Image::new_with_samples(
+            device,
+            allocator,
+            "hdr_scene_msaa4x",
+            extent,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            vk::SampleCountFlags::TYPE_4,
         )?;
         let bloom_a = Rgba16Image::new(
             device,
@@ -338,6 +365,7 @@ impl PostProcessSystem {
 
         let system = Self {
             hdr_scene,
+            hdr_msaa,
             bloom_a,
             bloom_b,
             sampler,
@@ -373,6 +401,14 @@ impl PostProcessSystem {
 
     pub fn hdr_view(&self) -> vk::ImageView {
         self.hdr_scene.view
+    }
+
+    pub fn hdr_msaa_image(&self) -> vk::Image {
+        self.hdr_msaa.image
+    }
+
+    pub fn hdr_msaa_view(&self) -> vk::ImageView {
+        self.hdr_msaa.view
     }
 
     fn update_descriptors(&self, device: &ash::Device, depth_view: vk::ImageView) {
@@ -467,6 +503,7 @@ impl PostProcessSystem {
         // SAFETY: Caller waited for `device_wait_idle()`.
         unsafe {
             self.hdr_scene.destroy(device, allocator);
+            self.hdr_msaa.destroy(device, allocator);
             self.bloom_a.destroy(device, allocator);
             self.bloom_b.destroy(device, allocator);
         }
@@ -478,6 +515,14 @@ impl PostProcessSystem {
             vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::SAMPLED
                 | vk::ImageUsageFlags::STORAGE,
+        )?;
+        self.hdr_msaa = Rgba16Image::new_with_samples(
+            device,
+            allocator,
+            "hdr_scene_msaa4x",
+            extent,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            vk::SampleCountFlags::TYPE_4,
         )?;
         self.bloom_a = Rgba16Image::new(
             device,
@@ -866,6 +911,7 @@ impl PostProcessSystem {
             device.destroy_sampler(self.sampler, None);
             self.bloom_b.destroy(device, allocator);
             self.bloom_a.destroy(device, allocator);
+            self.hdr_msaa.destroy(device, allocator);
             self.hdr_scene.destroy(device, allocator);
         }
     }
