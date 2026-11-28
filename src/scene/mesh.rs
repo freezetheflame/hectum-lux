@@ -30,6 +30,8 @@ pub enum PrimitiveKind {
     Sphere,
     Torus,
     Octahedron,
+    Cylinder,
+    Cone,
     StanfordBunny,
     UtahTeapot,
     Suzanne,
@@ -45,6 +47,8 @@ impl PrimitiveKind {
             Self::Sphere => "UV Sphere",
             Self::Torus => "Torus",
             Self::Octahedron => "Crystal",
+            Self::Cylinder => "Cylinder",
+            Self::Cone => "Cone",
             Self::StanfordBunny => "Stanford Bunny",
             Self::UtahTeapot => "Utah Teapot",
             Self::Suzanne => "Suzanne Monkey",
@@ -68,6 +72,8 @@ impl CpuMesh {
             PrimitiveKind::Sphere => Self::uv_sphere(0.65, 48, 32),
             PrimitiveKind::Torus => Self::torus(0.62, 0.22, 56, 28),
             PrimitiveKind::Octahedron => Self::octahedron(0.70),
+            PrimitiveKind::Cylinder => Self::cylinder(1.0, 1.0, 32),
+            PrimitiveKind::Cone => Self::cone(1.0, 1.0, 24),
             PrimitiveKind::StanfordBunny => load_obj_normalized("stanford_bunny.obj", 1.85)?,
             PrimitiveKind::UtahTeapot => load_obj_normalized("utah_teapot.obj", 1.75)?,
             PrimitiveKind::Suzanne => load_obj_normalized("suzanne.obj", 1.45)?,
@@ -230,6 +236,142 @@ impl CpuMesh {
             vertices.push(MeshVertex { position: tri[1], normal: n, uv: [0.0, 1.0], tangent: default_t });
             vertices.push(MeshVertex { position: tri[2], normal: n, uv: [1.0, 1.0], tangent: default_t });
             indices.extend_from_slice(&[base, base + 1, base + 2]);
+        }
+
+        Self { vertices, indices }
+    }
+
+    /// Unit cylinder (`radius`, `height` centered at `y = 0`) with smooth side walls and flat caps.
+    pub fn cylinder(radius: f32, height: f32, segments: u32) -> Self {
+        let half_h = height * 0.5;
+        let segs = segments.max(6);
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+
+        // Side wall
+        let side_base = vertices.len() as u32;
+        for i in 0..=segs {
+            let u = i as f32 / segs as f32;
+            let theta = u * TAU;
+            let (sin_t, cos_t) = theta.sin_cos();
+            let nx = cos_t;
+            let nz = sin_t;
+            let tangent = [-sin_t, 0.0, cos_t, 1.0];
+            vertices.push(MeshVertex {
+                position: [radius * nx, half_h, radius * nz],
+                normal: [nx, 0.0, nz],
+                uv: [u, 0.0],
+                tangent,
+            });
+            vertices.push(MeshVertex {
+                position: [radius * nx, -half_h, radius * nz],
+                normal: [nx, 0.0, nz],
+                uv: [u, 1.0],
+                tangent,
+            });
+        }
+        for i in 0..segs {
+            let a = side_base + i * 2;
+            let b = a + 1;
+            let c = a + 2;
+            let d = a + 3;
+            indices.extend_from_slice(&[a, c, b, c, d, b]);
+        }
+
+        // Top & bottom caps
+        for (y, ny, flip) in [(half_h, 1.0_f32, false), (-half_h, -1.0_f32, true)] {
+            let center_idx = vertices.len() as u32;
+            vertices.push(MeshVertex {
+                position: [0.0, y, 0.0],
+                normal: [0.0, ny, 0.0],
+                uv: [0.5, 0.5],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+            });
+            let ring_base = vertices.len() as u32;
+            for i in 0..=segs {
+                let theta = (i as f32 / segs as f32) * TAU;
+                let (sin_t, cos_t) = theta.sin_cos();
+                vertices.push(MeshVertex {
+                    position: [radius * cos_t, y, radius * sin_t],
+                    normal: [0.0, ny, 0.0],
+                    uv: [0.5 + 0.5 * cos_t, 0.5 + 0.5 * sin_t],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                });
+            }
+            for i in 0..segs {
+                if flip {
+                    indices.extend_from_slice(&[center_idx, ring_base + i, ring_base + i + 1]);
+                } else {
+                    indices.extend_from_slice(&[center_idx, ring_base + i + 1, ring_base + i]);
+                }
+            }
+        }
+
+        Self { vertices, indices }
+    }
+
+    /// Unit cone (`radius`, `height` centered at `y = 0`, apex at `+height/2`) with bottom cap.
+    pub fn cone(radius: f32, height: f32, segments: u32) -> Self {
+        let half_h = height * 0.5;
+        let segs = segments.max(6);
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+
+        let slope_y = radius / (radius * radius + height * height).sqrt();
+        let slope_r = height / (radius * radius + height * height).sqrt();
+
+        for i in 0..segs {
+            let u0 = i as f32 / segs as f32;
+            let u1 = (i + 1) as f32 / segs as f32;
+            let t0 = u0 * TAU;
+            let t1 = u1 * TAU;
+            let tm = (t0 + t1) * 0.5;
+            let (s0, c0) = t0.sin_cos();
+            let (s1, c1) = t1.sin_cos();
+            let (sm, cm) = tm.sin_cos();
+
+            let base = vertices.len() as u32;
+            vertices.push(MeshVertex {
+                position: [0.0, half_h, 0.0],
+                normal: [slope_r * cm, slope_y, slope_r * sm],
+                uv: [(u0 + u1) * 0.5, 0.0],
+                tangent: [-sm, 0.0, cm, 1.0],
+            });
+            vertices.push(MeshVertex {
+                position: [radius * c1, -half_h, radius * s1],
+                normal: [slope_r * c1, slope_y, slope_r * s1],
+                uv: [u1, 1.0],
+                tangent: [-s1, 0.0, c1, 1.0],
+            });
+            vertices.push(MeshVertex {
+                position: [radius * c0, -half_h, radius * s0],
+                normal: [slope_r * c0, slope_y, slope_r * s0],
+                uv: [u0, 1.0],
+                tangent: [-s0, 0.0, c0, 1.0],
+            });
+            indices.extend_from_slice(&[base, base + 1, base + 2]);
+        }
+
+        let center_idx = vertices.len() as u32;
+        vertices.push(MeshVertex {
+            position: [0.0, -half_h, 0.0],
+            normal: [0.0, -1.0, 0.0],
+            uv: [0.5, 0.5],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+        });
+        let ring_base = vertices.len() as u32;
+        for i in 0..=segs {
+            let theta = (i as f32 / segs as f32) * TAU;
+            let (sin_t, cos_t) = theta.sin_cos();
+            vertices.push(MeshVertex {
+                position: [radius * cos_t, -half_h, radius * sin_t],
+                normal: [0.0, -1.0, 0.0],
+                uv: [0.5 + 0.5 * cos_t, 0.5 + 0.5 * sin_t],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+            });
+        }
+        for i in 0..segs {
+            indices.extend_from_slice(&[center_idx, ring_base + i, ring_base + i + 1]);
         }
 
         Self { vertices, indices }

@@ -74,7 +74,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Sc
     vec4 ibl_params;    // x = env_rotation_rad, y = skybox_blur_lod, z = show_skybox, w = specular_aa
     vec4 screen_params; // x = inv_screen_w, y = inv_screen_h, z = point_light_count, w = rt_shadows_enabled
     MaterialBuffer materials;
-    uvec2 _pad_materials;
+    MaterialBuffer char_materials;
     GpuPointLight point_lights[8];
 };
 
@@ -166,7 +166,9 @@ bool passes_alpha_test(rayQueryEXT rq) {
     if (mat_idx < 0) {
         return true;
     }
-    GpuMaterial mat = pcs.scene.materials.materials[mat_idx];
+    GpuMaterial mat = (inst.clearcoat_params.z > 0.5)
+        ? pcs.scene.char_materials.materials[mat_idx]
+        : pcs.scene.materials.materials[mat_idx];
     float cutoff = mat.mr_ao_emissive.z;
     if (cutoff <= 0.0 || mat.tex_indices.x == NO_TEXTURE) {
         return true;
@@ -294,7 +296,9 @@ void main() {
         int mat_idx = int(inst.material_params.w);
 
         if (mat_idx >= 0) {
-            GpuMaterial mat = pcs.scene.materials.materials[mat_idx];
+            GpuMaterial mat = (inst.clearcoat_params.z > 0.5)
+        ? pcs.scene.char_materials.materials[mat_idx]
+        : pcs.scene.materials.materials[mat_idx];
             vec4 base_s = mat.base_color_factor;
             if (mat.tex_indices.x != NO_TEXTURE) {
                 base_s *= textureLod(u_bindless_textures[nonuniformEXT(mat.tex_indices.x)], hit_uv, 0.0);

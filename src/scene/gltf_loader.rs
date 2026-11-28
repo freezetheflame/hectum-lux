@@ -47,6 +47,8 @@ pub struct LoadedGltfScene {
     pub materials: Vec<LoadedGltfMaterial>,
     pub textures: Vec<LoadedGltfTexture>,
     pub skeleton: Option<SkeletonData>,
+    /// `true` for VRM 0.x models (which face `-Z` by spec and need a 180° Y-turn to face `+Z`).
+    pub is_vrm0: bool,
     pub total_triangles: u32,
 }
 
@@ -150,7 +152,8 @@ pub fn load_gltf_scene(relative_path: &str) -> Result<LoadedGltfScene> {
         });
     }
 
-    let skeleton = extract_skeleton(&document, &buffers);
+    let (vrm_bone_map, is_vrm0) = parse_vrm_metadata(&path);
+    let skeleton = extract_skeleton(&document, &buffers, &vrm_bone_map, is_vrm0);
 
     let mut primitives = Vec::new();
     let mut total_triangles = 0u32;
@@ -169,13 +172,14 @@ pub fn load_gltf_scene(relative_path: &str) -> Result<LoadedGltfScene> {
     }
 
     log::info!(
-        "Loaded glTF '{}': {} draw parts, {} materials, {} textures, {} triangles (skinned = {})",
+        "Loaded glTF '{}': {} draw parts, {} materials, {} textures, {} triangles (skinned = {}, vrm0 = {})",
         relative_path,
         primitives.len(),
         materials.len(),
         textures.len(),
         total_triangles,
-        skeleton.is_some()
+        skeleton.is_some(),
+        is_vrm0
     );
 
     Ok(LoadedGltfScene {
@@ -183,13 +187,103 @@ pub fn load_gltf_scene(relative_path: &str) -> Result<LoadedGltfScene> {
         materials,
         textures,
         skeleton,
+        is_vrm0,
         total_triangles,
     })
+}
+
+fn map_vrm_bone_key(key: &str) -> Option<HumanoidBone> {
+    match key {
+        "hips" => Some(HumanoidBone::Hips),
+        "spine" => Some(HumanoidBone::Spine),
+        "chest" => Some(HumanoidBone::Chest),
+        "upperChest" => Some(HumanoidBone::UpperChest),
+        "neck" => Some(HumanoidBone::Neck),
+        "head" => Some(HumanoidBone::Head),
+        "leftShoulder" => Some(HumanoidBone::LeftShoulder),
+        "leftUpperArm" => Some(HumanoidBone::LeftUpperArm),
+        "leftLowerArm" => Some(HumanoidBone::LeftLowerArm),
+        "leftHand" => Some(HumanoidBone::LeftHand),
+        "rightShoulder" => Some(HumanoidBone::RightShoulder),
+        "rightUpperArm" => Some(HumanoidBone::RightUpperArm),
+        "rightLowerArm" => Some(HumanoidBone::RightLowerArm),
+        "rightHand" => Some(HumanoidBone::RightHand),
+        "leftUpperLeg" => Some(HumanoidBone::LeftUpperLeg),
+        "leftLowerLeg" => Some(HumanoidBone::LeftLowerLeg),
+        "leftFoot" => Some(HumanoidBone::LeftFoot),
+        "rightUpperLeg" => Some(HumanoidBone::RightUpperLeg),
+        "rightLowerLeg" => Some(HumanoidBone::RightLowerLeg),
+        "rightFoot" => Some(HumanoidBone::RightFoot),
+        _ => None,
+    }
+}
+
+/// Parses the embedded JSON chunk of a `.vrm` / `.glb` file to extract official VRM 0.x (`extensions.VRM`)
+/// or VRM 1.0 (`extensions.VRMC_vrm`) humanoid bone indices and detect VRM 0.x `-Z` facing!
+fn parse_vrm_metadata(path: &Path) -> (std::collections::HashMap<usize, HumanoidBone>, bool) {
+    let mut map = std::collections::HashMap::new();
+    let Ok(bytes) = std::fs::read(path) else {
+        return (map, false);
+    };
+    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
+        return (map, false);
+    }
+    let chunk_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    if bytes.len() < 20 + chunk_len {
+        return (map, false);
+    }
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(&bytes[20..20 + chunk_len]) else {
+        return (map, false);
+    };
+    let Some(exts) = root.get("extensions") else {
+        return (map, false);
+    };
+
+    // VRM 1.0 (`VRMC_vrm`)
+    if let Some(human_bones) = exts
+        .get("VRMC_vrm")
+        .and_then(|v| v.get("humanoid"))
+        .and_then(|h| h.get("humanBones"))
+        .and_then(|b| b.as_object())
+    {
+        for (k, v) in human_bones {
+            if let (Some(bone), Some(node_idx)) =
+                (map_vrm_bone_key(k), v.get("node").and_then(|n| n.as_u64()))
+            {
+                map.insert(node_idx as usize, bone);
+            }
+        }
+        return (map, false);
+    }
+
+    // VRM 0.x (`VRM`) — faces `-Z` by specification!
+    if let Some(human_bones) = exts
+        .get("VRM")
+        .and_then(|v| v.get("humanoid"))
+        .and_then(|h| h.get("humanBones"))
+        .and_then(|b| b.as_array())
+    {
+        for entry in human_bones {
+            if let (Some(k), Some(node_idx)) = (
+                entry.get("bone").and_then(|b| b.as_str()),
+                entry.get("node").and_then(|n| n.as_u64()),
+            ) {
+                if let Some(bone) = map_vrm_bone_key(k) {
+                    map.insert(node_idx as usize, bone);
+                }
+            }
+        }
+        return (map, true);
+    }
+
+    (map, false)
 }
 
 fn extract_skeleton(
     document: &gltf::Document,
     buffers: &[gltf::buffer::Data],
+    vrm_bone_map: &std::collections::HashMap<usize, HumanoidBone>,
+    is_vrm0: bool,
 ) -> Option<SkeletonData> {
     if document.skins().len() == 0 {
         return None;
@@ -207,20 +301,27 @@ fn extract_skeleton(
     }
 
     let mut nodes = Vec::with_capacity(node_count);
-    let mut left_arm_x_sign = 1.0_f32;
+    let mut left_arm_x_sign = if is_vrm0 { -1.0_f32 } else { 1.0_f32 };
     let mut claimed_bones = std::collections::HashSet::new();
 
     for node in document.nodes() {
         let (t, r, s) = node.transform().decomposed();
         let name_str = node.name().unwrap_or("");
         let is_vrm_aim = name_str.to_ascii_lowercase().contains("j_aim_");
-        let candidate = node.name().and_then(HumanoidBone::from_node_name);
-        // Allow VRM 1.0 Aim-Constraint siblings to share UpperArm rotation, while deduplicating primary bones.
-        let bone = if is_vrm_aim {
-            candidate
+
+        let bone = if let Some(&vrm_bone) = vrm_bone_map.get(&node.index()) {
+            claimed_bones.insert(vrm_bone);
+            Some(vrm_bone)
+        } else if is_vrm_aim {
+            node.name().and_then(HumanoidBone::from_node_name)
+        } else if vrm_bone_map.is_empty() {
+            node.name()
+                .and_then(HumanoidBone::from_node_name)
+                .filter(|b| claimed_bones.insert(*b))
         } else {
-            candidate.filter(|b| claimed_bones.insert(*b))
+            None
         };
+
         if bone == Some(HumanoidBone::LeftLowerArm) && t[0].abs() > 1e-4 {
             left_arm_x_sign = t[0].signum();
         }

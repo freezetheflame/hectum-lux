@@ -21,7 +21,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
 use ash::vk;
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
@@ -84,6 +84,7 @@ struct GpuGltfScene {
     materials_buffer: GpuBuffer,
     materials_addr: vk::DeviceAddress,
     skeleton: Option<SkeletonData>,
+    is_vrm0: bool,
     last_pose_hash: u64,
     total_triangles: u32,
 }
@@ -103,6 +104,7 @@ pub struct Renderer {
     postprocess: PostProcessSystem,
     textures: BindlessTexturePool,
     gltf_scene: Option<GpuGltfScene>,
+    char_gltf: Option<GpuGltfScene>,
     ssao: SsaoSystem,
     ibl: IblSystem,
     shadow: ShadowSystem,
@@ -265,6 +267,7 @@ impl Renderer {
                 postprocess: sub.postprocess,
                 textures: sub.textures,
                 gltf_scene: None,
+                char_gltf: None,
                 ssao: sub.ssao,
                 ibl: sub.ibl,
                 shadow: sub.shadow,
@@ -316,13 +319,21 @@ impl Renderer {
     }
 
     pub fn has_active_skeleton(&self, scene: &SceneConfig) -> bool {
-        self.active_gltf_scene(scene)
+        self.active_char_gltf(scene)
             .is_some_and(|g| g.skeleton.is_some())
+            || self
+                .active_gltf_scene(scene)
+                .is_some_and(|g| g.skeleton.is_some())
     }
 
     fn active_gltf_scene(&self, scene: &SceneConfig) -> Option<&GpuGltfScene> {
         let path = scene.gltf_scene_path.as_deref()?;
         self.gltf_scene.as_ref().filter(|g| g.source_path == path)
+    }
+
+    fn active_char_gltf(&self, scene: &SceneConfig) -> Option<&GpuGltfScene> {
+        let path = scene.character_gltf_path.as_deref()?;
+        self.char_gltf.as_ref().filter(|g| g.source_path == path)
     }
 
     pub fn active_triangle_count(&self, scene: &SceneConfig) -> u32 {
@@ -333,47 +344,16 @@ impl Renderer {
             .filter_map(|o| self.meshes.get(&o.primitive))
             .map(|m| m.index_count / 3)
             .sum();
-        let gltf_tris = self
+        let env_tris = self
             .active_gltf_scene(scene)
             .map_or(0, |g| g.total_triangles);
-        studio_tris + gltf_tris
+        let char_tris = self
+            .active_char_gltf(scene)
+            .map_or(0, |g| g.total_triangles);
+        studio_tris + env_tris + char_tris
     }
 
-    fn ensure_gltf_scene_loaded(&mut self, scene: &SceneConfig) -> Result<()> {
-        let Some(ref path) = scene.gltf_scene_path else {
-            return Ok(());
-        };
-        if self
-            .gltf_scene
-            .as_ref()
-            .is_some_and(|g| g.source_path == *path)
-        {
-            return Ok(());
-        }
-
-        // SAFETY: Wait idle before releasing any previously uploaded glTF scene.
-        unsafe {
-            self.ctx.device.device_wait_idle()?;
-        }
-        if let Some(mut old) = self.gltf_scene.take() {
-            // SAFETY: GPU is idle.
-            unsafe {
-                old.materials_buffer
-                    .destroy(&self.ctx.device, &mut self.allocator);
-                for mut p in old.primitives.drain(..) {
-                    if let Some(mut blas) = p.mesh.blas.take() {
-                        blas.destroy(&self.ctx, &mut self.allocator);
-                    }
-                    p.mesh
-                        .vertex_buffer
-                        .destroy(&self.ctx.device, &mut self.allocator);
-                    p.mesh
-                        .index_buffer
-                        .destroy(&self.ctx.device, &mut self.allocator);
-                }
-            }
-        }
-
+    fn upload_gltf_to_gpu(&mut self, path: &str) -> Result<GpuGltfScene> {
         let loaded = load_gltf_scene(path)?;
         let mut gpu_tex_ids = Vec::with_capacity(loaded.textures.len());
         for tex in &loaded.textures {
@@ -512,32 +492,70 @@ impl Renderer {
             primitives.len()
         );
 
-        self.gltf_scene = Some(GpuGltfScene {
-            source_path: path.clone(),
+        Ok(GpuGltfScene {
+            source_path: path.to_owned(),
             primitives,
             materials_buffer,
             materials_addr,
             skeleton: loaded.skeleton,
+            is_vrm0: loaded.is_vrm0,
             last_pose_hash: 0,
             total_triangles: loaded.total_triangles,
-        });
+        })
+    }
+
+    fn destroy_gltf_scene(&mut self, mut old: GpuGltfScene) {
+        // SAFETY: Caller waited for `device_wait_idle()`.
+        unsafe {
+            old.materials_buffer
+                .destroy(&self.ctx.device, &mut self.allocator);
+            for mut p in old.primitives.drain(..) {
+                if let Some(mut blas) = p.mesh.blas.take() {
+                    blas.destroy(&self.ctx, &mut self.allocator);
+                }
+                p.mesh
+                    .vertex_buffer
+                    .destroy(&self.ctx.device, &mut self.allocator);
+                p.mesh
+                    .index_buffer
+                    .destroy(&self.ctx.device, &mut self.allocator);
+            }
+        }
+    }
+
+    fn ensure_gltf_scene_loaded(&mut self, scene: &SceneConfig) -> Result<()> {
+        if let Some(ref path) = scene.gltf_scene_path {
+            if !self
+                .gltf_scene
+                .as_ref()
+                .is_some_and(|g| g.source_path == *path)
+            {
+                // SAFETY: Wait idle before releasing any previously uploaded environment glTF.
+                unsafe { self.ctx.device.device_wait_idle()? };
+                if let Some(old) = self.gltf_scene.take() {
+                    self.destroy_gltf_scene(old);
+                }
+                self.gltf_scene = Some(self.upload_gltf_to_gpu(path)?);
+            }
+        }
+        if let Some(ref path) = scene.character_gltf_path {
+            if !self
+                .char_gltf
+                .as_ref()
+                .is_some_and(|g| g.source_path == *path)
+            {
+                // SAFETY: Wait idle before releasing any previously uploaded character glTF.
+                unsafe { self.ctx.device.device_wait_idle()? };
+                if let Some(old) = self.char_gltf.take() {
+                    self.destroy_gltf_scene(old);
+                }
+                self.char_gltf = Some(self.upload_gltf_to_gpu(path)?);
+            }
+        }
         Ok(())
     }
 
     fn ensure_gltf_pose_updated(&mut self, scene: &SceneConfig) -> Result<()> {
-        let Some(ref path) = scene.gltf_scene_path else {
-            return Ok(());
-        };
-        let Some(gltf) = self.gltf_scene.as_mut() else {
-            return Ok(());
-        };
-        if gltf.source_path != *path {
-            return Ok(());
-        }
-        let Some(ref skeleton) = gltf.skeleton else {
-            return Ok(());
-        };
-
         let mut hasher = DefaultHasher::new();
         scene.pose.preset.hash(&mut hasher);
         scene.pose.head_yaw_deg.to_bits().hash(&mut hasher);
@@ -546,58 +564,72 @@ impl Renderer {
         scene.pose.torso_twist_deg.to_bits().hash(&mut hasher);
         let pose_hash = hasher.finish();
 
-        if gltf.last_pose_hash == pose_hash {
-            return Ok(());
-        }
-
-        // SAFETY: Wait for GPU idle before rewriting skinned vertex buffers & rebuilding BLASes.
-        unsafe {
-            self.ctx.device.device_wait_idle()?;
-        }
-
-        let joint_palettes = skeleton.evaluate_skin_matrices(&scene.pose);
-        let mut skinned_scratch = Vec::new();
-
-        for (idx, prim) in gltf.primitives.iter_mut().enumerate() {
-            let (Some(rest), Some(skin_idx), Some(weights)) = (
-                prim.rest_vertices.as_deref(),
-                prim.skin_index,
-                prim.skin_weights.as_deref(),
-            ) else {
+        for (slot_opt, active_path) in [
+            (&mut self.char_gltf, scene.character_gltf_path.as_deref()),
+            (&mut self.gltf_scene, scene.gltf_scene_path.as_deref()),
+        ] {
+            let Some(expected_path) = active_path else {
                 continue;
             };
-            let Some(joints) = joint_palettes.get(skin_idx) else {
+            let Some(gltf) = slot_opt.as_mut() else {
                 continue;
             };
-
-            apply_linear_blend_skinning(rest, weights, joints, &mut skinned_scratch);
-            prim.mesh.vertex_buffer.write_slice(&skinned_scratch)?;
-            prim.world_aabb = Aabb::from_points(
-                skinned_scratch
-                    .iter()
-                    .map(|v| Vec3::from_array(v.position)),
-            );
-
-            if self.ctx.ray_tracing_supported && prim.mesh.index_count >= 3 {
-                if let Some(mut old_blas) = prim.mesh.blas.take() {
-                    // SAFETY: GPU is idle.
-                    unsafe { old_blas.destroy(&self.ctx, &mut self.allocator) };
-                }
-                prim.mesh.blas = Some(GpuBlas::build(
-                    &self.ctx,
-                    &mut self.allocator,
-                    &format!("gltf_posed_{idx}"),
-                    prim.mesh.vertex_addr,
-                    skinned_scratch.len() as u32,
-                    prim.mesh.index_addr,
-                    prim.mesh.index_count / 3,
-                    prim.opaque,
-                )?);
+            if gltf.source_path != expected_path || gltf.last_pose_hash == pose_hash {
+                continue;
             }
-        }
+            let Some(ref skeleton) = gltf.skeleton else {
+                continue;
+            };
 
-        gltf.last_pose_hash = pose_hash;
-        self.last_tlas_hash = 0; // Force TLAS rebuild so RT Shadows & Path Tracing see the new pose!
+            // SAFETY: Wait for GPU idle before rewriting skinned vertex buffers & rebuilding BLASes.
+            unsafe {
+                self.ctx.device.device_wait_idle()?;
+            }
+
+            let joint_palettes = skeleton.evaluate_skin_matrices(&scene.pose);
+            let mut skinned_scratch = Vec::new();
+
+            for (idx, prim) in gltf.primitives.iter_mut().enumerate() {
+                let (Some(rest), Some(skin_idx), Some(weights)) = (
+                    prim.rest_vertices.as_deref(),
+                    prim.skin_index,
+                    prim.skin_weights.as_deref(),
+                ) else {
+                    continue;
+                };
+                let Some(joints) = joint_palettes.get(skin_idx) else {
+                    continue;
+                };
+
+                apply_linear_blend_skinning(rest, weights, joints, &mut skinned_scratch);
+                prim.mesh.vertex_buffer.write_slice(&skinned_scratch)?;
+                prim.world_aabb = Aabb::from_points(
+                    skinned_scratch
+                        .iter()
+                        .map(|v| Vec3::from_array(v.position)),
+                );
+
+                if self.ctx.ray_tracing_supported && prim.mesh.index_count >= 3 {
+                    if let Some(mut old_blas) = prim.mesh.blas.take() {
+                        // SAFETY: GPU is idle.
+                        unsafe { old_blas.destroy(&self.ctx, &mut self.allocator) };
+                    }
+                    prim.mesh.blas = Some(GpuBlas::build(
+                        &self.ctx,
+                        &mut self.allocator,
+                        &format!("gltf_posed_{idx}"),
+                        prim.mesh.vertex_addr,
+                        skinned_scratch.len() as u32,
+                        prim.mesh.index_addr,
+                        prim.mesh.index_count / 3,
+                        prim.opaque,
+                    )?);
+                }
+            }
+
+            gltf.last_pose_hash = pose_hash;
+            self.last_tlas_hash = 0;
+        }
         Ok(())
     }
 
@@ -673,6 +705,11 @@ impl Renderer {
 
         let mut hasher = DefaultHasher::new();
         scene.gltf_scene_path.hash(&mut hasher);
+        scene.character_gltf_path.hash(&mut hasher);
+        scene.character_position.x.to_bits().hash(&mut hasher);
+        scene.character_position.y.to_bits().hash(&mut hasher);
+        scene.character_position.z.to_bits().hash(&mut hasher);
+        scene.character_yaw_deg.to_bits().hash(&mut hasher);
         for obj in scene.objects.iter().filter(|o| o.visible) {
             (obj.primitive as u32).hash(&mut hasher);
             for f in obj.model_matrix().to_cols_array() {
@@ -738,6 +775,31 @@ impl Renderer {
                         base_color_metallic: [1.0, 1.0, 1.0, 0.0],
                         material_params: [0.6, 0.0, 0.0, prim.material_index as f32],
                         clearcoat_params: [0.0, 0.06, 0.0, 0.0],
+                    },
+                });
+            }
+        }
+
+        if let Some(char_g) = self.active_char_gltf(scene) {
+            let vrm0_turn = if char_g.is_vrm0 { 180.0_f32 } else { 0.0_f32 };
+            let char_world = Mat4::from_rotation_translation(
+                Quat::from_rotation_y((scene.character_yaw_deg + vrm0_turn).to_radians()),
+                scene.character_position,
+            );
+            for prim in &char_g.primitives {
+                let Some(ref blas) = prim.mesh.blas else {
+                    continue;
+                };
+                inputs.push(RtInstanceInput {
+                    blas_addr: blas.device_address,
+                    transform: char_world * prim.transform,
+                    opaque: prim.opaque,
+                    gpu_instance: GpuRtInstance {
+                        vertex_addr: prim.mesh.vertex_addr,
+                        index_addr: prim.mesh.index_addr,
+                        base_color_metallic: [1.0, 1.0, 1.0, 0.0],
+                        material_params: [0.6, 0.0, 0.0, prim.material_index as f32],
+                        clearcoat_params: [0.0, 0.06, 1.0, 0.0], // z=1.0 -> char_materials!
                     },
                 });
             }
@@ -854,6 +916,16 @@ impl Renderer {
         let gltf_materials_addr = self
             .active_gltf_scene(scene)
             .map_or(0, |g| g.materials_addr);
+        let char_materials_addr = self
+            .active_char_gltf(scene)
+            .map_or(0, |g| g.materials_addr);
+        let vrm0_turn = self
+            .active_char_gltf(scene)
+            .map_or(0.0_f32, |g| if g.is_vrm0 { 180.0 } else { 0.0 });
+        let char_world_mat = Mat4::from_rotation_translation(
+            Quat::from_rotation_y((scene.character_yaw_deg + vrm0_turn).to_radians()),
+            scene.character_position,
+        );
 
         // Compute CPU AABB Frustum Culling list for the active architectural glTF scene!
         let frustum = Frustum::from_view_proj(view_proj_mat);
@@ -981,7 +1053,7 @@ impl Renderer {
                 if use_rt_shadows { 1.0 } else { 0.0 },
             ],
             materials_addr: gltf_materials_addr,
-            _pad_materials: 0,
+            char_materials_addr,
             point_lights: gpu_point_lights,
             style_params: [
                 scene.style.shading_style.shader_id(),
@@ -1265,6 +1337,36 @@ impl Renderer {
                         );
                     }
                 }
+                if let Some(char_g) = self.active_char_gltf(scene) {
+                    for prim in &char_g.primitives {
+                        let shadow_pcs = ShadowPushConstants {
+                            vertex_buffer_addr: prim.mesh.vertex_addr,
+                            light_mvp: (light_vp_mat * char_world_mat * prim.transform)
+                                .to_cols_array_2d(),
+                        };
+                        self.ctx.device.cmd_bind_index_buffer(
+                            cmd,
+                            prim.mesh.index_buffer.vk_buffer(),
+                            0,
+                            vk::IndexType::UINT32,
+                        );
+                        self.ctx.device.cmd_push_constants(
+                            cmd,
+                            self.shadow.pipeline_layout,
+                            vk::ShaderStageFlags::VERTEX,
+                            0,
+                            bytemuck::bytes_of(&shadow_pcs),
+                        );
+                        self.ctx.device.cmd_draw_indexed(
+                            cmd,
+                            prim.mesh.index_count,
+                            1,
+                            0,
+                            0,
+                            0,
+                        );
+                    }
+                }
             }
             self.ctx.device.cmd_end_rendering(cmd);
 
@@ -1315,6 +1417,31 @@ impl Renderer {
                     let cam_pcs = ShadowPushConstants {
                         vertex_buffer_addr: prim.mesh.vertex_addr,
                         light_mvp: (view_proj_mat * prim.transform).to_cols_array_2d(),
+                    };
+                    self.ctx.device.cmd_bind_index_buffer(
+                        cmd,
+                        prim.mesh.index_buffer.vk_buffer(),
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+                    self.ctx.device.cmd_push_constants(
+                        cmd,
+                        self.ssao.depth_prepass_layout,
+                        vk::ShaderStageFlags::VERTEX,
+                        0,
+                        bytemuck::bytes_of(&cam_pcs),
+                    );
+                    self.ctx
+                        .device
+                        .cmd_draw_indexed(cmd, prim.mesh.index_count, 1, 0, 0, 0);
+                }
+            }
+            if let Some(char_g) = self.active_char_gltf(scene) {
+                for prim in &char_g.primitives {
+                    let cam_pcs = ShadowPushConstants {
+                        vertex_buffer_addr: prim.mesh.vertex_addr,
+                        light_mvp: (view_proj_mat * char_world_mat * prim.transform)
+                            .to_cols_array_2d(),
                     };
                     self.ctx.device.cmd_bind_index_buffer(
                         cmd,
@@ -1516,7 +1643,50 @@ impl Renderer {
                 }
             }
 
-            // Inverted-Hull Comic Outline Pass (Front-Face Culled clip-space normal extrusion!)
+            if let Some(char_g) = self.active_char_gltf(scene) {
+                self.ctx.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.gltf_pipeline.pipeline,
+                );
+                self.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.gltf_pipeline.layout,
+                    0,
+                    &sets_3d,
+                    &[],
+                );
+                for prim in &char_g.primitives {
+                    let pcs = MeshPushConstants {
+                        scene_data_addr,
+                        vertex_buffer_addr: prim.mesh.vertex_addr,
+                        model: (char_world_mat * prim.transform).to_cols_array_2d(),
+                        base_color_metallic: [1.0, 1.0, 1.0, 0.0],
+                        material_params: [0.6, 0.0, 0.0, 0.0],
+                        clearcoat_params: [0.0, 0.06, prim.material_index as f32, 1.0],
+                    };
+                    self.ctx.device.cmd_bind_index_buffer(
+                        cmd,
+                        prim.mesh.index_buffer.vk_buffer(),
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+                    self.ctx.device.cmd_push_constants(
+                        cmd,
+                        self.gltf_pipeline.layout,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        bytemuck::bytes_of(&pcs),
+                    );
+                    self.ctx
+                        .device
+                        .cmd_draw_indexed(cmd, prim.mesh.index_count, 1, 0, 0, 0);
+                }
+            }
+
+            // Inverted-Hull Delicate Lineart Pass (Character & Hero Objects ONLY — never architectural walls,
+            // matching real Genshin Impact / Endfield art direction!)
             if scene.style.outline_enabled
                 && scene.debug_view == crate::scene::DebugViewMode::LitPbr
             {
@@ -1533,6 +1703,7 @@ impl Renderer {
                     &sets_3d,
                     &[],
                 );
+                if scene.character_gltf_path.is_none() {
                 for obj in scene
                     .objects
                     .iter()
@@ -1571,16 +1742,16 @@ impl Renderer {
                         .device
                         .cmd_draw_indexed(cmd, gpu_mesh.index_count, 1, 0, 0, 0);
                 }
-                if let Some(gltf) = self.active_gltf_scene(scene) {
-                    for &prim_idx in &visible_gltf_indices {
-                        let prim = &gltf.primitives[prim_idx];
+                }
+                if let Some(char_g) = self.active_char_gltf(scene) {
+                    for prim in &char_g.primitives {
                         let pcs = MeshPushConstants {
                             scene_data_addr,
                             vertex_buffer_addr: prim.mesh.vertex_addr,
-                            model: prim.transform.to_cols_array_2d(),
+                            model: (char_world_mat * prim.transform).to_cols_array_2d(),
                             base_color_metallic: [1.0, 1.0, 1.0, 0.0],
                             material_params: [0.6, 0.0, 0.0, 0.0],
-                            clearcoat_params: [0.0, 0.06, prim.material_index as f32, 0.0],
+                            clearcoat_params: [0.0, 0.06, prim.material_index as f32, 1.0],
                         };
                         self.ctx.device.cmd_bind_index_buffer(
                             cmd,
@@ -1862,20 +2033,11 @@ impl Drop for Renderer {
             self.rt.destroy(&self.ctx, &mut self.allocator);
             self.postprocess
                 .destroy(&self.ctx.device, &mut self.allocator);
-            if let Some(mut gltf) = self.gltf_scene.take() {
-                gltf.materials_buffer
-                    .destroy(&self.ctx.device, &mut self.allocator);
-                for mut p in gltf.primitives.drain(..) {
-                    if let Some(mut blas) = p.mesh.blas.take() {
-                        blas.destroy(&self.ctx, &mut self.allocator);
-                    }
-                    p.mesh
-                        .vertex_buffer
-                        .destroy(&self.ctx.device, &mut self.allocator);
-                    p.mesh
-                        .index_buffer
-                        .destroy(&self.ctx.device, &mut self.allocator);
-                }
+            if let Some(gltf) = self.gltf_scene.take() {
+                self.destroy_gltf_scene(gltf);
+            }
+            if let Some(char_g) = self.char_gltf.take() {
+                self.destroy_gltf_scene(char_g);
             }
             self.textures.destroy(&self.ctx.device, &mut self.allocator);
             self.ssao.destroy(&self.ctx.device, &mut self.allocator);

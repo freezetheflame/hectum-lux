@@ -360,16 +360,28 @@ impl HudState {
 
             section_header(ui, "SCENE PRESETS & SHADER X-RAY");
             ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Teyvat Plaza").clicked() {
+                    *scene = SceneConfig::preset_genshin_teyvat();
+                    self.selected_object = 0;
+                }
+                if ui.small_button("Talos-II Pad").clicked() {
+                    *scene = SceneConfig::preset_endfield_talos();
+                    self.selected_object = 0;
+                }
+                if ui.small_button("Genshin Sponza").clicked() {
+                    *scene = SceneConfig::preset_genshin_courtyard();
+                    self.selected_object = 0;
+                }
+                if ui.small_button("Endfield Sponza").clicked() {
+                    *scene = SceneConfig::preset_endfield_outpost();
+                    self.selected_object = 0;
+                }
                 if ui.small_button("Anime Studio").clicked() {
                     *scene = SceneConfig::preset_anime_character();
                     self.selected_object = 0;
                 }
                 if ui.small_button("Sponza").clicked() {
                     *scene = SceneConfig::preset_sponza_atrium();
-                    self.selected_object = 0;
-                }
-                if ui.small_button("Sponza Dusk").clicked() {
-                    *scene = SceneConfig::preset_sponza_torchlight();
                     self.selected_object = 0;
                 }
                 if ui.small_button("Gold Bunny").clicked() {

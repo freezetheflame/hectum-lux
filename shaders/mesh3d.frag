@@ -63,7 +63,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Sc
     vec4 ibl_params;    // x = env_rotation_rad, y = skybox_blur_lod, z = show_skybox, w = specular_aa
     vec4 screen_params; // x = inv_screen_w, y = inv_screen_h, z = point_light_count, w = 0
     MaterialBuffer materials;
-    uvec2 _pad_materials;
+    MaterialBuffer char_materials;
     GpuPointLight point_lights[8];
     vec4 style_params;        // x = shading_style, y = toon_threshold, z = toon_feather, w = rim_strength
     vec4 shadow_tint_outline; // rgb = shadow_tint, w = outline_width_px
@@ -333,8 +333,10 @@ void main() {
     float clearcoat_roughness = clamp(pcs.clearcoat_params.y, 0.04, 0.6);
 
     if (gltf_mat_idx >= 0) {
-        // Bindless glTF 2.0 PBR Material Path (Albedo + Normal Map + Metallic-Roughness + AO + Alpha Mask)
-        GpuMaterial mat = pcs.scene.materials.materials[gltf_mat_idx];
+        // Bindless glTF 2.0 PBR Material Path (Environment OR Rigged Character via `clearcoat_params.w`)
+        GpuMaterial mat = (pcs.clearcoat_params.w > 0.5)
+            ? pcs.scene.char_materials.materials[gltf_mat_idx]
+            : pcs.scene.materials.materials[gltf_mat_idx];
         vec4 base_sample = mat.base_color_factor;
         if (mat.tex_indices.x != NO_TEXTURE) {
             base_sample *= texture(u_bindless_textures[nonuniformEXT(mat.tex_indices.x)], v_uv);
@@ -558,13 +560,13 @@ void main() {
         vec3 cel_rim = mix(albedo, vec3(1.0, 0.96, 0.90), 0.72) * rim_step * rim_str * 0.85;
 
         // Clean flat anime illumination + subtle AO + metallic IBL glint + point lights
-        float sun_scale = clamp(pcs.scene.sun_dir_intensity.w * 0.38, 0.45, 1.55);
+        float sun_scale = clamp(pcs.scene.sun_dir_intensity.w * 0.28, 0.45, 1.15);
         vec3 metal_refl = base_spec_ibl * metallic * env_intensity * 0.65;
         hdr_color = cel_diff * sun_scale * mix(0.78, 1.0, ao)
             + cel_spec
-            + cel_rim
+            + cel_rim * 0.65
             + metal_refl
-            + point_light_sum * 0.85
+            + point_light_sum * 0.65
             + albedo * emissive;
     }
 

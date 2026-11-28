@@ -34,6 +34,10 @@ pub struct CliArgs {
     #[arg(long)]
     pub character: Option<String>,
 
+    /// Optional path to a custom `.glb` / `.gltf` environment map to load behind the character.
+    #[arg(long)]
+    pub env: Option<String>,
+
     /// Optional character pose preset: `relaxed`, `operator`, `wave`, `combat`, or `tpose`.
     #[arg(long)]
     pub pose: Option<String>,

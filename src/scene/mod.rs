@@ -1,5 +1,6 @@
 pub mod camera;
 pub mod culling;
+pub mod diorama;
 pub mod gltf_loader;
 pub mod hdr_loader;
 pub mod mesh;
@@ -407,21 +408,22 @@ impl StyleConfig {
             }
             ShadingStyle::EndfieldStylized => {
                 self.outline_enabled = true;
-                self.outline_width_px = 0.9;
-                self.outline_color = [0.04, 0.05, 0.07];
+                self.outline_width_px = 0.55;
+                self.outline_color = [0.06, 0.07, 0.10];
                 self.toon_threshold = 0.44;
                 self.toon_feather = 0.22;
                 self.shadow_tint = [0.52, 0.58, 0.72];
-                self.rim_strength = 0.95;
+                self.rim_strength = 0.88;
             }
             ShadingStyle::GenshinToon => {
+                // Authentic Genshin Impact: ultra-delicate (~0.72px) warm colored lineart, soft luminous cel ramp!
                 self.outline_enabled = true;
-                self.outline_width_px = 1.85;
-                self.outline_color = [0.08, 0.05, 0.09];
-                self.toon_threshold = 0.48;
-                self.toon_feather = 0.045;
-                self.shadow_tint = [0.56, 0.52, 0.76];
-                self.rim_strength = 1.15;
+                self.outline_width_px = 0.72;
+                self.outline_color = [0.18, 0.12, 0.14];
+                self.toon_threshold = 0.46;
+                self.toon_feather = 0.065;
+                self.shadow_tint = [0.58, 0.54, 0.76];
+                self.rim_strength = 0.78;
             }
         }
     }
@@ -431,8 +433,16 @@ impl StyleConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneConfig {
     pub name: String,
+    /// Optional architectural environment glTF (e.g. `sponza/Sponza.gltf`).
     #[serde(default)]
     pub gltf_scene_path: Option<String>,
+    /// Optional rigged character `.vrm` / `.glb` placed inside the scene (outlined independently!).
+    #[serde(default)]
+    pub character_gltf_path: Option<String>,
+    #[serde(default)]
+    pub character_position: Vec3,
+    #[serde(default)]
+    pub character_yaw_deg: f32,
     pub clear_color_linear: [f32; 4],
     pub sky_ambient: [f32; 3],
     pub ground_ambient: [f32; 3],
@@ -456,19 +466,244 @@ pub struct SceneConfig {
 
 impl Default for SceneConfig {
     fn default() -> Self {
-        Self::preset_anime_character()
+        Self::preset_genshin_teyvat()
+    }
+}
+
+fn default_demo_character_path() -> String {
+    let klee = Path::new(r"D:\MODELS\Klee.vrm");
+    if klee.exists() {
+        String::from(r"D:\MODELS\Klee.vrm")
+    } else {
+        String::from("character/anime_sample.vrm")
     }
 }
 
 impl SceneConfig {
-    /// M10 Anime Character Static Render Studio: loads an open-source `.vrm` / `.glb` anime character
-    /// with 1-click switching between `Genshin Toon`, `Endfield Style`, `Realistic PBR`, and `Path Tracing`!
+    /// Lightweight Stylized **Genshin Impact — Mondstadt / Teyvat Ruins Plaza** Diorama!
+    /// Loads in < 0.3s in Release (no heavy Sponza textures), featuring a sunlit meadow,
+    /// ivory-and-gold stone dais, ruins pillars, pine trees, and a hovering Anemo Teleport Waypoint!
+    pub fn preset_genshin_teyvat() -> Self {
+        let mut style = StyleConfig::default();
+        style.apply_preset(ShadingStyle::GenshinToon);
+        Self {
+            name: String::from("Genshin Style - Teyvat Ruins Plaza"),
+            gltf_scene_path: None,
+            character_gltf_path: Some(default_demo_character_path()),
+            character_position: Vec3::new(0.0, 0.255, 0.0),
+            character_yaw_deg: 0.0,
+            clear_color_linear: [0.22, 0.48, 0.88, 1.0],
+            sky_ambient: [0.45, 0.68, 0.96],
+            ground_ambient: [0.16, 0.28, 0.14],
+            animate_scene: true,
+            debug_view: DebugViewMode::LitPbr,
+            environment: EnvironmentConfig {
+                preset: EnvironmentPreset::RoyalEsplanade,
+                intensity: 1.05,
+                rotation_deg: 40.0,
+                skybox_blur: 0.12,
+                show_skybox: true,
+                ssao_enabled: true,
+                ssao_radius: 0.38,
+                ssao_strength: 1.10,
+                specular_aa: 0.70,
+            },
+            post_process: PostProcessConfig {
+                frustum_culling: true,
+                bloom_enabled: true,
+                bloom_threshold: 1.40,
+                bloom_intensity: 0.28,
+                exposure: 1.02,
+                point_light_scale: 1.0,
+                rt_shadows: true,
+                path_tracing: false,
+                pt_max_bounces: 4,
+                vignette: 0.14,
+                dof_strength: 0.30,
+            },
+            style,
+            pose: PoseConfig {
+                preset: crate::scene::skinning::CharacterPose::RelaxedStand,
+                ..PoseConfig::default()
+            },
+            point_lights: vec![PointLight {
+                name: String::from("Anemo Waypoint Glow"),
+                position: Vec3::new(-1.85, 1.45, -1.65),
+                color: [0.28, 0.92, 1.0],
+                intensity: 9.5,
+                radius: 7.5,
+                flicker: false,
+                enabled: true,
+            }],
+            sun: DirectionalLight {
+                azimuth_deg: 36.0,
+                elevation_deg: 46.0,
+                color: [1.0, 0.95, 0.84],
+                intensity: 3.4,
+                cast_shadows: true,
+                shadow_softness: 1.4,
+                shadow_extent: 9.0,
+            },
+            camera: Camera::from_eye_and_target(
+                Vec3::new(0.35, 1.05, 2.35),
+                Vec3::new(0.24, 0.85, -0.15),
+                42.0,
+                false,
+            ),
+            objects: diorama::build_genshin_teyvat_objects(),
+        }
+    }
+
+    /// Lightweight Stylized **Arknights: Endfield — Talos-II Industrial Tactical Helipad** Diorama!
+    /// Slate concrete deck, Endfield fluorescent yellow `#F5D800` protocol trim, gunmetal gantry pylons,
+    /// glowing industrial beacon strips, tactical cargo crates, and an amber Originium crystal!
+    pub fn preset_endfield_talos() -> Self {
+        let mut style = StyleConfig::default();
+        style.apply_preset(ShadingStyle::EndfieldStylized);
+        Self {
+            name: String::from("Endfield Style - Talos-II Tactical Helipad"),
+            gltf_scene_path: None,
+            character_gltf_path: Some(default_demo_character_path()),
+            character_position: Vec3::new(0.0, 0.178, 0.0),
+            character_yaw_deg: 0.0,
+            clear_color_linear: [0.045, 0.058, 0.082, 1.0],
+            sky_ambient: [0.18, 0.26, 0.38],
+            ground_ambient: [0.06, 0.07, 0.09],
+            animate_scene: true,
+            debug_view: DebugViewMode::LitPbr,
+            environment: EnvironmentConfig {
+                preset: EnvironmentPreset::VeniceSunset,
+                intensity: 0.72,
+                rotation_deg: 115.0,
+                skybox_blur: 0.25,
+                show_skybox: true,
+                ssao_enabled: true,
+                ssao_radius: 0.45,
+                ssao_strength: 1.35,
+                specular_aa: 0.85,
+            },
+            post_process: PostProcessConfig {
+                frustum_culling: true,
+                bloom_enabled: true,
+                bloom_threshold: 1.15,
+                bloom_intensity: 0.42,
+                exposure: 1.05,
+                point_light_scale: 1.0,
+                rt_shadows: true,
+                path_tracing: false,
+                pt_max_bounces: 4,
+                vignette: 0.34,
+                dof_strength: 0.36,
+            },
+            style,
+            pose: PoseConfig {
+                preset: crate::scene::skinning::CharacterPose::HeroicIdle,
+                ..PoseConfig::default()
+            },
+            point_lights: vec![
+                PointLight {
+                    name: String::from("Originium Amber Core"),
+                    position: Vec3::new(1.75, 1.15, -1.75),
+                    color: [1.0, 0.58, 0.12],
+                    intensity: 12.0,
+                    radius: 8.0,
+                    flicker: true,
+                    enabled: true,
+                },
+                PointLight {
+                    name: String::from("Protocol Cyan Rim"),
+                    position: Vec3::new(-1.8, 2.4, -2.0),
+                    color: [0.22, 0.82, 1.0],
+                    intensity: 9.0,
+                    radius: 8.5,
+                    flicker: false,
+                    enabled: true,
+                },
+            ],
+            sun: DirectionalLight {
+                azimuth_deg: -42.0,
+                elevation_deg: 32.0,
+                color: [1.0, 0.84, 0.68],
+                intensity: 3.1,
+                cast_shadows: true,
+                shadow_softness: 1.5,
+                shadow_extent: 9.0,
+            },
+            camera: Camera::from_eye_and_target(
+                Vec3::new(0.35, 1.00, 2.35),
+                Vec3::new(0.24, 0.82, -0.15),
+                42.0,
+                false,
+            ),
+            objects: diorama::build_endfield_talos_objects(),
+        }
+    }
+
+    /// Genshin Impact Sunlit European Courtyard: VRM anime character standing inside the sunlit Sponza
+    /// colonnade with delicate `0.72px` colored lineart (character-only), bright cel shading, & Bokeh DoF!
+    pub fn preset_genshin_courtyard() -> Self {
+        let mut cfg = Self::preset_sponza_atrium();
+        cfg.name = String::from("Genshin Style - Sunlit Courtyard Showcase");
+        cfg.character_gltf_path = Some(default_demo_character_path());
+        cfg.character_position = Vec3::new(-4.8, 0.0, 0.0);
+        cfg.character_yaw_deg = -90.0;
+        cfg.style.apply_preset(ShadingStyle::GenshinToon);
+        cfg.pose.preset = crate::scene::skinning::CharacterPose::RelaxedStand;
+        cfg.environment.preset = EnvironmentPreset::RoyalEsplanade;
+        cfg.environment.intensity = 1.05;
+        cfg.environment.skybox_blur = 0.08;
+        cfg.sun.azimuth_deg = 32.0;
+        cfg.sun.elevation_deg = 58.0;
+        cfg.sun.intensity = 3.6;
+        cfg.post_process.bloom_threshold = 1.45;
+        cfg.post_process.bloom_intensity = 0.22;
+        cfg.post_process.vignette = 0.18;
+        cfg.post_process.dof_strength = 0.35;
+        cfg.post_process.point_light_scale = 0.35;
+        cfg.camera = Camera::from_eye_and_target(
+            Vec3::new(-7.45, 1.15, 0.38),
+            Vec3::new(-4.80, 0.98, -0.22),
+            44.0,
+            false,
+        );
+        cfg.objects.clear();
+        cfg
+    }
+
+    /// Arknights: Endfield Dusk Outpost: Operator-posed character inside dusk fire-lit Sponza with
+    /// semi-realistic stylized PBR, flickering warm braziers, cool silhouette rim light & Bokeh DoF!
+    pub fn preset_endfield_outpost() -> Self {
+        let mut cfg = Self::preset_sponza_torchlight();
+        cfg.name = String::from("Endfield Style - Dusk Outpost Showcase");
+        cfg.character_gltf_path = Some(default_demo_character_path());
+        cfg.character_position = Vec3::new(-4.8, 0.0, 0.0);
+        cfg.character_yaw_deg = -90.0;
+        cfg.style.apply_preset(ShadingStyle::EndfieldStylized);
+        cfg.pose.preset = crate::scene::skinning::CharacterPose::HeroicIdle;
+        cfg.post_process.bloom_threshold = 1.25;
+        cfg.post_process.bloom_intensity = 0.34;
+        cfg.post_process.vignette = 0.38;
+        cfg.post_process.dof_strength = 0.42;
+        cfg.camera = Camera::from_eye_and_target(
+            Vec3::new(-7.45, 1.15, 0.38),
+            Vec3::new(-4.80, 0.98, -0.22),
+            44.0,
+            false,
+        );
+        cfg.objects.clear();
+        cfg
+    }
+
+    /// Pure Studio Anime Character Showcase (clean photography stage).
     pub fn preset_anime_character() -> Self {
         let mut style = StyleConfig::default();
         style.apply_preset(ShadingStyle::GenshinToon);
         Self {
             name: String::from("M10 - Anime Character Studio (Genshin / Endfield / PBR)"),
-            gltf_scene_path: Some(String::from("character/anime_sample.vrm")),
+            gltf_scene_path: None,
+            character_gltf_path: Some(default_demo_character_path()),
+            character_position: Vec3::ZERO,
+            character_yaw_deg: 0.0,
             clear_color_linear: [0.030, 0.038, 0.062, 1.0],
             sky_ambient: [0.22, 0.28, 0.45],
             ground_ambient: [0.08, 0.09, 0.12],
@@ -548,6 +783,9 @@ impl SceneConfig {
         Self {
             name: String::from("M8 - Crytek Sponza Atrium (HDR Bloom + Point Lights + Culling)"),
             gltf_scene_path: Some(String::from("sponza/Sponza.gltf")),
+            character_gltf_path: None,
+            character_position: Vec3::ZERO,
+            character_yaw_deg: 0.0,
             clear_color_linear: [0.018, 0.024, 0.038, 1.0],
             sky_ambient: [0.17, 0.25, 0.42],
             ground_ambient: [0.05, 0.06, 0.09],
@@ -663,6 +901,9 @@ impl SceneConfig {
         Self {
             name: String::from("M6 - SSAO, Specular Occlusion & Clearcoat Studio"),
             gltf_scene_path: None,
+            character_gltf_path: None,
+            character_position: Vec3::ZERO,
+            character_yaw_deg: 0.0,
             clear_color_linear: [0.018, 0.024, 0.038, 1.0],
             sky_ambient: [0.17, 0.25, 0.42],
             ground_ambient: [0.05, 0.06, 0.09],

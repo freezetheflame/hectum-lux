@@ -34,7 +34,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Sc
     vec4 ibl_params;
     vec4 screen_params;
     MaterialBuffer materials;
-    uvec2 _pad_materials;
+    MaterialBuffer char_materials;
     GpuPointLight point_lights[8];
     vec4 style_params;
     vec4 shadow_tint_outline;
@@ -47,7 +47,7 @@ layout(push_constant, scalar) uniform MeshPushConstants {
     mat4 model;
     vec4 base_color_metallic;
     vec4 material_params;
-    vec4 clearcoat_params; // z = gltf_mat_idx
+    vec4 clearcoat_params; // z = gltf_mat_idx, w = use_char_materials (>0.5)
 } pcs;
 
 layout(location = 0) in vec2 v_uv;
@@ -58,7 +58,9 @@ void main() {
     int gltf_mat_idx = int(pcs.clearcoat_params.z);
 
     if (gltf_mat_idx >= 0) {
-        GpuMaterial mat = pcs.scene.materials.materials[gltf_mat_idx];
+        GpuMaterial mat = (pcs.clearcoat_params.w > 0.5)
+            ? pcs.scene.char_materials.materials[gltf_mat_idx]
+            : pcs.scene.materials.materials[gltf_mat_idx];
         vec4 base_sample = mat.base_color_factor;
         if (mat.tex_indices.x != NO_TEXTURE) {
             base_sample *= texture(u_bindless_textures[nonuniformEXT(mat.tex_indices.x)], v_uv);
@@ -70,8 +72,8 @@ void main() {
         albedo = base_sample.rgb;
     }
 
-    // Genshin / MToon style colored ink: darkens surface albedo + blends with ink tint
+    // Authentic Genshin-style delicate colored lineart: mostly darkened surface albedo with warm ink hint
     vec3 ink_tint = pcs.scene.outline_color_pad.rgb;
-    vec3 ink_color = mix(albedo * 0.16, ink_tint, 0.45);
+    vec3 ink_color = mix(albedo * 0.34, ink_tint, 0.25);
     out_color = vec4(ink_color, 1.0);
 }

@@ -23,17 +23,31 @@ fn main() -> Result<()> {
         Some(path) => SceneConfig::load_from_file(path)?,
         None => SceneConfig::default(),
     };
-    if let Some(ref char_path) = args.character {
-        scene = SceneConfig::preset_anime_character();
-        scene.gltf_scene_path = Some(char_path.clone());
-    }
     if let Some(ref style_str) = args.style {
         match style_str.to_lowercase().as_str() {
             "pbr" | "realistic" => scene.style.apply_preset(ShadingStyle::RealisticPbr),
-            "endfield" | "stylized" => scene.style.apply_preset(ShadingStyle::EndfieldStylized),
-            "genshin" | "toon" | "anime" => scene.style.apply_preset(ShadingStyle::GenshinToon),
+            "endfield" | "stylized" => {
+                if args.scene.is_none() {
+                    scene = SceneConfig::preset_endfield_talos();
+                } else {
+                    scene.style.apply_preset(ShadingStyle::EndfieldStylized);
+                }
+            }
+            "genshin" | "toon" | "anime" => {
+                if args.scene.is_none() {
+                    scene = SceneConfig::preset_genshin_teyvat();
+                } else {
+                    scene.style.apply_preset(ShadingStyle::GenshinToon);
+                }
+            }
             other => log::warn!("Unknown --style '{other}' (expected pbr, endfield, or genshin)"),
         }
+    }
+    if let Some(ref char_path) = args.character {
+        scene.character_gltf_path = Some(char_path.clone());
+    }
+    if let Some(ref env_path) = args.env {
+        scene.gltf_scene_path = Some(env_path.clone());
     }
     if let Some(ref pose_str) = args.pose {
         match pose_str.to_lowercase().as_str() {

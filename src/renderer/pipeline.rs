@@ -55,7 +55,7 @@ pub struct SceneGpuData {
     pub ibl_params: [f32; 4],
     pub screen_params: [f32; 4],
     pub materials_addr: vk::DeviceAddress,
-    pub _pad_materials: u64,
+    pub char_materials_addr: vk::DeviceAddress,
     pub point_lights: [GpuPointLight; MAX_POINT_LIGHTS],
     /// `x = shading_style, y = toon_threshold, z = toon_feather, w = rim_strength`.
     pub style_params: [f32; 4],
