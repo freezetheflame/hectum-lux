@@ -5,6 +5,7 @@ pub mod gltf_loader;
 pub mod hdr_loader;
 pub mod mesh;
 pub mod obj_loader;
+pub mod pmx_loader;
 pub mod skinning;
 
 use std::fs;
@@ -416,13 +417,13 @@ impl StyleConfig {
                 self.rim_strength = 0.88;
             }
             ShadingStyle::GenshinToon => {
-                // Authentic Genshin Impact: ultra-delicate (~0.72px) warm colored lineart, soft luminous cel ramp!
+                // Authentic Genshin Impact: crisp ~0.95px warm dark-brown lineart, airy high-key rose-lavender shadows!
                 self.outline_enabled = true;
-                self.outline_width_px = 0.72;
-                self.outline_color = [0.18, 0.12, 0.14];
-                self.toon_threshold = 0.46;
-                self.toon_feather = 0.065;
-                self.shadow_tint = [0.58, 0.54, 0.76];
+                self.outline_width_px = 0.95;
+                self.outline_color = [0.22, 0.11, 0.10];
+                self.toon_threshold = 0.48;
+                self.toon_feather = 0.055;
+                self.shadow_tint = [0.82, 0.74, 0.80];
                 self.rim_strength = 0.78;
             }
         }
@@ -479,6 +480,15 @@ fn default_demo_character_path() -> String {
     }
 }
 
+fn default_endfield_character_path() -> String {
+    let claude = Path::new(r"D:\MODELS\Claude\Claude.pmx");
+    if claude.exists() {
+        String::from(r"D:\MODELS\Claude\Claude.pmx")
+    } else {
+        default_demo_character_path()
+    }
+}
+
 impl SceneConfig {
     /// Lightweight Stylized **Genshin Impact — Mondstadt / Teyvat Ruins Plaza** Diorama!
     /// Loads in < 0.3s in Release (no heavy Sponza textures), featuring a sunlit meadow,
@@ -499,49 +509,60 @@ impl SceneConfig {
             debug_view: DebugViewMode::LitPbr,
             environment: EnvironmentConfig {
                 preset: EnvironmentPreset::RoyalEsplanade,
-                intensity: 1.05,
+                intensity: 0.85,
                 rotation_deg: 40.0,
                 skybox_blur: 0.12,
                 show_skybox: true,
                 ssao_enabled: true,
                 ssao_radius: 0.38,
-                ssao_strength: 1.10,
+                ssao_strength: 1.15,
                 specular_aa: 0.70,
             },
             post_process: PostProcessConfig {
                 frustum_culling: true,
                 bloom_enabled: true,
-                bloom_threshold: 1.40,
-                bloom_intensity: 0.28,
+                bloom_threshold: 1.65,
+                bloom_intensity: 0.20,
                 exposure: 1.02,
                 point_light_scale: 1.0,
                 rt_shadows: true,
                 path_tracing: false,
                 pt_max_bounces: 4,
                 vignette: 0.14,
-                dof_strength: 0.30,
+                dof_strength: 0.28,
             },
             style,
             pose: PoseConfig {
                 preset: crate::scene::skinning::CharacterPose::RelaxedStand,
                 ..PoseConfig::default()
             },
-            point_lights: vec![PointLight {
-                name: String::from("Anemo Waypoint Glow"),
-                position: Vec3::new(-1.85, 1.45, -1.65),
-                color: [0.28, 0.92, 1.0],
-                intensity: 9.5,
-                radius: 7.5,
-                flicker: false,
-                enabled: true,
-            }],
+            point_lights: vec![
+                PointLight {
+                    name: String::from("Anemo Waypoint Glow"),
+                    position: Vec3::new(-1.85, 1.45, -1.65),
+                    color: [0.36, 0.90, 1.0],
+                    intensity: 4.2,
+                    radius: 7.0,
+                    flicker: false,
+                    enabled: true,
+                },
+                PointLight {
+                    name: String::from("Teyvat Soft Sky Fill"),
+                    position: Vec3::new(2.25, 2.10, 1.85),
+                    color: [1.0, 0.96, 0.90],
+                    intensity: 2.4,
+                    radius: 9.5,
+                    flicker: false,
+                    enabled: true,
+                },
+            ],
             sun: DirectionalLight {
-                azimuth_deg: 36.0,
-                elevation_deg: 46.0,
-                color: [1.0, 0.95, 0.84],
-                intensity: 3.4,
+                azimuth_deg: 32.0,
+                elevation_deg: 38.0,
+                color: [1.0, 0.96, 0.89],
+                intensity: 2.45,
                 cast_shadows: true,
-                shadow_softness: 1.4,
+                shadow_softness: 1.8,
                 shadow_extent: 9.0,
             },
             camera: Camera::from_eye_and_target(
@@ -563,7 +584,7 @@ impl SceneConfig {
         Self {
             name: String::from("Endfield Style - Talos-II Tactical Helipad"),
             gltf_scene_path: None,
-            character_gltf_path: Some(default_demo_character_path()),
+            character_gltf_path: Some(default_endfield_character_path()),
             character_position: Vec3::new(0.0, 0.178, 0.0),
             character_yaw_deg: 0.0,
             clear_color_linear: [0.045, 0.058, 0.082, 1.0],
@@ -630,8 +651,8 @@ impl SceneConfig {
                 shadow_extent: 9.0,
             },
             camera: Camera::from_eye_and_target(
-                Vec3::new(0.35, 1.00, 2.35),
-                Vec3::new(0.24, 0.82, -0.15),
+                Vec3::new(0.42, 1.32, 2.95),
+                Vec3::new(0.30, 1.08, -0.15),
                 42.0,
                 false,
             ),

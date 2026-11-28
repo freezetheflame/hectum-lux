@@ -30,6 +30,7 @@ struct MeshVertex {
     vec3 normal;
     vec2 uv;
     vec4 tangent;
+    vec3 smooth_normal;
 };
 
 struct GpuMaterial {
@@ -322,7 +323,9 @@ void main() {
     vec3 H = normalize(V + L);
 
     vec2 screen_uv = gl_FragCoord.xy * pcs.scene.screen_params.xy;
-    float ao = textureLod(u_ssao_map, screen_uv, 0.0).r;
+    vec2 ao_depth = textureLod(u_ssao_map, screen_uv, 0.0).rg;
+    float ao = ao_depth.r;
+    float my_lin_depth = ao_depth.g;
 
     vec3 albedo = pcs.base_color_metallic.rgb;
     float metallic = clamp(pcs.base_color_metallic.a, 0.0, 1.0);
@@ -331,12 +334,14 @@ void main() {
     int pattern_id = int(pcs.material_params.w + 0.5);
     float clearcoat = clamp(pcs.clearcoat_params.x, 0.0, 1.0);
     float clearcoat_roughness = clamp(pcs.clearcoat_params.y, 0.04, 0.6);
+    int mat_class = 0;
 
     if (gltf_mat_idx >= 0) {
         // Bindless glTF 2.0 PBR Material Path (Environment OR Rigged Character via `clearcoat_params.w`)
         GpuMaterial mat = (pcs.clearcoat_params.w > 0.5)
             ? pcs.scene.char_materials.materials[gltf_mat_idx]
             : pcs.scene.materials.materials[gltf_mat_idx];
+        mat_class = int(mat.mr_ao_emissive.w + 0.5);
         vec4 base_sample = mat.base_color_factor;
         if (mat.tex_indices.x != NO_TEXTURE) {
             base_sample *= texture(u_bindless_textures[nonuniformEXT(mat.tex_indices.x)], v_uv);
@@ -523,51 +528,108 @@ void main() {
 
         hdr_color = hdr_color + sss_glow + cool_lift + endfield_rim;
     } else if (shading_style == 2 && is_grid < 0.5) {
-        // --- STYLE 2: Genshin Impact / Classic Anime Cel-Shaded NPR ---
+        // --- STYLE 2: Genshin Impact (Console-Grade Decoupled Pipeline) ---
+        // Architecture from miHoYo's PlayStation/GDC talk:
+        //   1) Environment (`!is_character`): Energy-conserving Stylized PBR + cool sky shadow lift
+        //   2) Character (`is_character`):    Calibrated Multi-Stop Genshin Shadow Ramp + warm SSS
+        //      terminator + hair angel-ring + tight edge rim (strictly < 1.0 linear so skin never blows out!)
+        bool is_character = (pcs.clearcoat_params.w > 0.5);
         float thresh = pcs.scene.style_params.y;
-        float feather = max(pcs.scene.style_params.z, 0.01);
+        float feather = max(pcs.scene.style_params.z, 0.015);
         float rim_str = pcs.scene.style_params.w;
 
-        float raw_ndl = dot(N, L);
-        float half_l = raw_ndl * 0.5 + 0.5;
-        float cel_val = min(half_l, mix(0.22, 1.0, shadow));
-        float cel_ramp = smoothstep(thresh - feather, thresh + feather, cel_val);
+        if (!is_character) {
+            // Stylized PBR Environment: keep physical /PI energy conservation so stone & grass never overexpose,
+            // while lifting shadowed crevices with a clean Teyvat sky-blue tint!
+            float shadow_mask = 1.0 - clamp(ndotl * shadow * 1.25, 0.0, 1.0);
+            vec3 sky_lift = albedo * pcs.scene.shadow_tint_outline.rgb * shadow_mask * (1.0 - metallic) * 0.11 * env_intensity;
+            hdr_color = hdr_color * 0.88 + sky_lift;
+        } else {
+            // Genshin Impact Character Material ID Shading (`mat_class`: 0 = Matte Cloth, 1 = Face/Skin, 2 = Hair, 3 = Metal/Leather)
+            // High-key, bright, matte 2D-illustration aesthetic (zero plastic shine, zero muddy SSAO, clean SDF-style face!)
+            float lit_energy = clamp(pcs.scene.sun_dir_intensity.w * 0.30 + env_intensity * 0.18, 0.78, 0.96);
+            vec3 lit_col = albedo * mix(vec3(1.0), pcs.scene.sun_color.rgb, 0.08);
 
-        // Warm saturated terminator band right at the cel shadow boundary (Genshin signature!)
-        float term_band = (1.0 - abs(cel_ramp * 2.0 - 1.0)) * (1.0 - metallic);
-        vec3 shadow_col = albedo * pcs.scene.shadow_tint_outline.rgb;
-        vec3 lit_col = albedo * mix(vec3(1.0), pcs.scene.sun_color.rgb, 0.22);
-        vec3 cel_diff = mix(shadow_col, lit_col, cel_ramp)
-            + albedo * vec3(0.42, 0.14, 0.06) * term_band * 0.45;
+            // NiloCat / JasonMa / Genshin Screen-Space Depth-Offset Rim Light:
+            // Samples linear depth offset along screen-space light direction for crisp, uniform-width anime rim!
+            vec4 clip_cur = pcs.scene.view_proj * vec4(v_world_pos, 1.0);
+            vec4 clip_lit = pcs.scene.view_proj * vec4(v_world_pos + L * 0.15, 1.0);
+            vec2 ndc_cur = clip_cur.xy / max(clip_cur.w, 1e-4);
+            vec2 ndc_lit = clip_lit.xy / max(clip_lit.w, 1e-4);
+            vec2 rim_dir_ndc = ndc_lit - ndc_cur;
+            float rlen = length(rim_dir_ndc);
+            vec2 rim_dir_uv = (rlen > 1e-5) ? (rim_dir_ndc / rlen) : vec2(1.0, 0.0);
+            // Convert NDC direction (+Y up) to Vulkan screen UV direction (+Y down)
+            rim_dir_uv.y = -rim_dir_uv.y;
+            float rim_px = mix(2.2, 3.0, clamp(rim_str, 0.0, 1.0));
+            vec2 off_uv = clamp(screen_uv + rim_dir_uv * rim_px * pcs.scene.screen_params.xy, vec2(0.0), vec2(1.0));
+            float off_lin_depth = textureLod(u_ssao_map, off_uv, 0.0).g;
+            float depth_rim_mask = smoothstep(0.08, 0.26, off_lin_depth - my_lin_depth);
 
-        // Quantized crisp anime specular highlight + Kajiya-Kay Hair Angel-Ring highlight!
-        float ndoth = max(dot(N, H), 0.0);
-        float spec_exp = mix(96.0, 10.0, roughness);
-        float spec_raw = pow(ndoth, spec_exp) * shadow;
-        float spec_step = smoothstep(0.36, 0.48, spec_raw);
+            if (mat_class == 1) {
+                // --- GENSHIN SDF-STYLE FACE / SKIN SHADER ---
+                // Project face normal onto the horizontal XZ plane (zero Y/nose/chin bumps!)
+                // -> produces the iconic Genshin ultra-clean vertical left/right face shadow split!
+                vec3 horiz_n = normalize(vec3(N.x, 0.0, N.z + 0.45 * (V.z >= 0.0 ? 1.0 : -1.0)));
+                vec3 horiz_l = normalize(vec3(L.x, 0.0, L.z));
+                float face_half_l = dot(horiz_n, horiz_l) * 0.5 + 0.5;
+                float face_ramp = smoothstep(0.45, 0.54, face_half_l);
 
-        vec3 ref_axis = (abs(N.x) < 0.9) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0);
-        vec3 strand_t = normalize(cross(N, ref_axis) + N * 0.10);
-        float tdoth = dot(strand_t, H);
-        float sin_th = sqrt(max(1.0 - tdoth * tdoth, 0.0));
-        float angel_ring = smoothstep(0.58, 0.74, pow(sin_th, 36.0)) * shadow * (1.0 - metallic) * smoothstep(0.15, 0.65, half_l);
+                // Warm luminous rosy-peach skin shadow (NEVER muddy grey/purple!) + ZERO self-shadow / SSAO / specular!
+                vec3 warm_skin_shadow = albedo * vec3(0.95, 0.79, 0.76);
+                vec3 face_diff = mix(warm_skin_shadow, lit_col, face_ramp);
 
-        vec3 cel_spec = mix(vec3(1.0), albedo, metallic) * (spec_step * mix(0.28, 1.10, metallic) + angel_ring * 0.28) * sun_radiance * 0.38;
+                // Crisp Depth-Rim along the sunlit cheek/ear silhouette
+                vec3 cel_rim = vec3(1.0, 0.96, 0.90) * depth_rim_mask * rim_str * 0.22;
 
-        // Stepped anime Fresnel rim light
-        float rim_f = pow(clamp(1.0 - ndotv, 0.0, 1.0), 2.8);
-        float rim_step = smoothstep(0.36, 0.50, rim_f) * smoothstep(-0.2, 0.4, half_l);
-        vec3 cel_rim = mix(albedo, vec3(1.0, 0.96, 0.90), 0.72) * rim_step * rim_str * 0.85;
+                hdr_color = face_diff * lit_energy + cel_rim + albedo * emissive;
+            } else {
+                float raw_ndl = dot(N, L);
+                float half_l = raw_ndl * 0.5 + 0.5;
+                // Keep character cel boundary clean & painterly (gentle shadow hint, no jagged dark self-shadow blotches)
+                float cel_val = min(half_l, mix(0.72, 1.0, shadow));
+                float cel_ramp = smoothstep(thresh - feather, thresh + feather, cel_val);
 
-        // Clean flat anime illumination + subtle AO + metallic IBL glint + point lights
-        float sun_scale = clamp(pcs.scene.sun_dir_intensity.w * 0.28, 0.45, 1.15);
-        vec3 metal_refl = base_spec_ibl * metallic * env_intensity * 0.65;
-        hdr_color = cel_diff * sun_scale * mix(0.78, 1.0, ao)
-            + cel_spec
-            + cel_rim * 0.65
-            + metal_refl
-            + point_light_sum * 0.65
-            + albedo * emissive;
+                // Clean airy Genshin Shadow Ramp (warm rose-lavender shadow + soft coral SSS terminator)
+                vec3 shadow_tint = pcs.scene.shadow_tint_outline.rgb;
+                vec3 shadow_col = albedo * shadow_tint;
+
+                float term_band = (1.0 - abs(cel_ramp * 2.0 - 1.0)) * (1.0 - metallic);
+                vec3 cel_diff = mix(shadow_col, lit_col, cel_ramp)
+                    + albedo * vec3(0.22, 0.08, 0.04) * term_band * 0.28;
+
+                // Strictly matte cloth (ZERO plastic specular!); delicate hair sheen ONLY on hair; metal glint ONLY on true metal!
+                vec3 cel_spec = vec3(0.0);
+                vec3 metal_refl = vec3(0.0);
+                vec3 sun_tint = mix(vec3(1.0), pcs.scene.sun_color.rgb, 0.35);
+
+                if (mat_class == 2) {
+                    // Subtle warm Kajiya-Kay Hair Angel-Ring (ONLY on hair!)
+                    vec3 ref_axis = (abs(N.x) < 0.9) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0);
+                    vec3 strand_t = normalize(cross(N, ref_axis) + N * 0.12);
+                    float tdoth = dot(strand_t, H);
+                    float sin_th = sqrt(max(1.0 - tdoth * tdoth, 0.0));
+                    float angel_ring = smoothstep(0.70, 0.84, pow(sin_th, 44.0)) * smoothstep(0.30, 0.68, half_l);
+                    cel_spec = mix(albedo, sun_tint, 0.45) * angel_ring * 0.14;
+                } else if (mat_class == 3 && metallic > 0.45) {
+                    float ndoth = max(dot(N, H), 0.0);
+                    float spec_exp = mix(96.0, 24.0, roughness);
+                    float spec_step = smoothstep(0.52, 0.64, pow(ndoth, spec_exp));
+                    cel_spec = mix(sun_tint, albedo, metallic) * spec_step * 0.35;
+                    metal_refl = min(base_spec_ibl * metallic * env_intensity * 0.35, vec3(0.50));
+                }
+
+                // Crisp uniform-width Screen-Space Depth-Rim (NiloCat / Genshin signature!)
+                vec3 cel_rim = mix(albedo, vec3(1.0, 0.97, 0.90), 0.65) * depth_rim_mask * rim_str * 0.34;
+
+                // Keep anime characters spotless (no muddy dark SSAO smudges on white lace or skin!)
+                hdr_color = cel_diff * lit_energy * mix(0.96, 1.0, ao)
+                    + cel_spec
+                    + cel_rim
+                    + metal_refl
+                    + albedo * emissive;
+            }
+        }
     }
 
     out_color = vec4(hdr_color, 1.0);

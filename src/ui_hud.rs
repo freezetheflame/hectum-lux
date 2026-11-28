@@ -353,6 +353,28 @@ impl HudState {
                 if ui.small_button("Reset Pose").clicked() {
                     scene.pose = PoseConfig::default();
                 }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Model:")
+                            .font(FontId::proportional(11.5))
+                            .color(Color32::from_rgb(164, 178, 204)),
+                    );
+                    if Path::new(r"D:\MODELS\Klee.vrm").exists()
+                        && ui.small_button("Klee (.vrm)").clicked()
+                    {
+                        scene.character_gltf_path = Some(String::from(r"D:\MODELS\Klee.vrm"));
+                    }
+                    if Path::new(r"D:\MODELS\Claude\Claude.pmx").exists()
+                        && ui.small_button("Claude (.pmx)").clicked()
+                    {
+                        scene.character_gltf_path =
+                            Some(String::from(r"D:\MODELS\Claude\Claude.pmx"));
+                    }
+                    if ui.small_button("Sample (.vrm)").clicked() {
+                        scene.character_gltf_path =
+                            Some(String::from("character/anime_sample.vrm"));
+                    }
+                });
             }
 
             ui.add_space(4.0);

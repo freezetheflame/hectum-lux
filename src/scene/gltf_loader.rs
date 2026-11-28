@@ -25,10 +25,42 @@ pub struct LoadedGltfMaterial {
     pub metallic_factor: f32,
     pub roughness_factor: f32,
     pub alpha_cutoff: f32,
+    /// Stylized anime material class (`0` = Matte Cloth, `1` = Face/Skin, `2` = Hair, `3` = Metal/Leather).
+    pub material_class: f32,
     pub albedo_tex: Option<usize>,
     pub normal_tex: Option<usize>,
     pub metallic_roughness_tex: Option<usize>,
     pub occlusion_tex: Option<usize>,
+}
+
+/// Classifies an anime character material into Genshin-style Material IDs from material + texture names:
+/// `0.0` = Matte Cloth, `1.0` = Face/Skin, `2.0` = Hair, `3.0` = Metal/Leather.
+pub fn classify_anime_material(mat_name: &str, tex_name: &str, metallic: f32) -> f32 {
+    let combined = format!(
+        "{} {}",
+        mat_name.to_ascii_lowercase(),
+        tex_name.to_ascii_lowercase()
+    );
+    let has = |keys: &[&str]| keys.iter().any(|k| combined.contains(k));
+
+    if has(&[
+        "face", "skin", "eye", "mouth", "brow", "lash", "cheek", "meshiro", "gansei", "hyoujou",
+        "mimi", "momo", "脸", "表情", "顔", "目", "眼", "口", "肌", "肤", "耳",
+    ]) {
+        return 1.0;
+    }
+    if has(&["hair", "bang", "ponytail", "头发", "髪", "发", "刘海"]) {
+        return 2.0;
+    }
+    if metallic > 0.35
+        || has(&[
+            "metal", "gold", "silver", "armor", "weapon", "leather", "boot", "shoe", "belt",
+            "vision", "gem", "金属", "靴", "鞋", "皮", "饰",
+        ])
+    {
+        return 3.0;
+    }
+    0.0
 }
 
 /// Single drawable primitive inside a glTF 2.0 architectural scene or skinned character.
@@ -83,6 +115,13 @@ pub fn resolve_scene_asset_path(relative: &str) -> Result<PathBuf> {
 /// slots, alpha-cutout masks, and automatic tangent generation for normal mapping.
 pub fn load_gltf_scene(relative_path: &str) -> Result<LoadedGltfScene> {
     let path = resolve_scene_asset_path(relative_path)?;
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pmx"))
+    {
+        return crate::scene::pmx_loader::load_pmx_scene(&path);
+    }
     log::info!("Importing glTF 2.0 scene '{}'...", path.display());
 
     let (document, buffers, images) = gltf::import(&path)
@@ -114,11 +153,22 @@ pub fn load_gltf_scene(relative_path: &str) -> Result<LoadedGltfScene> {
             _ => 0.0,
         };
 
+        let albedo_tex_name = albedo_tex
+            .and_then(|idx| document.images().nth(idx))
+            .and_then(|im| im.name())
+            .unwrap_or("");
+        let material_class = classify_anime_material(
+            mat.name().unwrap_or(""),
+            albedo_tex_name,
+            pbr.metallic_factor(),
+        );
+
         materials.push(LoadedGltfMaterial {
             base_color_factor: pbr.base_color_factor(),
             metallic_factor: pbr.metallic_factor(),
             roughness_factor: pbr.roughness_factor(),
             alpha_cutoff,
+            material_class,
             albedo_tex,
             normal_tex,
             metallic_roughness_tex: mr_tex,
@@ -133,6 +183,7 @@ pub fn load_gltf_scene(relative_path: &str) -> Result<LoadedGltfScene> {
         metallic_factor: 0.0,
         roughness_factor: 0.6,
         alpha_cutoff: 0.0,
+        material_class: 0.0,
         albedo_tex: None,
         normal_tex: None,
         metallic_roughness_tex: None,
@@ -302,6 +353,7 @@ fn extract_skeleton(
 
     let mut nodes = Vec::with_capacity(node_count);
     let mut left_arm_x_sign = if is_vrm0 { -1.0_f32 } else { 1.0_f32 };
+    let mut rest_arm_droop_deg = 0.0_f32;
     let mut claimed_bones = std::collections::HashSet::new();
 
     for node in document.nodes() {
@@ -324,6 +376,7 @@ fn extract_skeleton(
 
         if bone == Some(HumanoidBone::LeftLowerArm) && t[0].abs() > 1e-4 {
             left_arm_x_sign = t[0].signum();
+            rest_arm_droop_deg = (-t[1]).atan2(t[0].abs()).to_degrees().clamp(0.0, 60.0);
         }
         nodes.push(SkeletonNode {
             parent: parents[node.index()],
@@ -361,6 +414,7 @@ fn extract_skeleton(
         nodes,
         skins,
         left_arm_x_sign,
+        rest_arm_droop_deg,
     })
 }
 
@@ -412,14 +466,10 @@ fn collect_node_primitives(
                 None => compute_smooth_tangents(&positions, &normals, &uvs, &indices),
             };
 
-            let vertices: Vec<MeshVertex> = (0..positions.len())
-                .map(|i| MeshVertex {
-                    position: positions[i],
-                    normal: normals[i],
-                    uv: uvs[i],
-                    tangent: tangents[i],
-                })
+            let mut vertices: Vec<MeshVertex> = (0..positions.len())
+                .map(|i| MeshVertex::new(positions[i], normals[i], uvs[i], tangents[i]))
                 .collect();
+            crate::scene::mesh::bake_smooth_normals(&mut vertices);
 
             let skin_index = node.skin().map(|s| s.index());
             let skin_weights = if skin_index.is_some() {
@@ -489,8 +539,8 @@ fn collect_node_primitives(
     }
 }
 
-/// Computes orthonormal tangent vectors (`xyz` + handedness `w`) when a glTF mesh omits `TANGENT`.
-fn compute_smooth_tangents(
+/// Computes orthonormal tangent vectors (`xyz` + handedness `w`) when a glTF/PMX mesh omits `TANGENT`.
+pub fn compute_smooth_tangents(
     positions: &[[f32; 3]],
     normals: &[[f32; 3]],
     uvs: &[[f32; 2]],

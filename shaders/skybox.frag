@@ -31,7 +31,30 @@ void main() {
     if (pcs.env_params.w < 0.5) {
         discard;
     }
-    vec3 dir = rotate_y(normalize(v_ray_dir), pcs.env_params.y);
+    vec3 ray = normalize(v_ray_dir);
+
+    // Genshin Impact / Teyvat Mondstadt Soft Luminous Azure Sky Dome (`env_params.w > 1.5`)
+    if (pcs.env_params.w > 1.5) {
+        float h = clamp(ray.y, -0.15, 1.0);
+        vec3 zenith_col  = vec3(0.08, 0.28, 0.78); // crisp Mondstadt azure
+        vec3 mid_sky_col = vec3(0.28, 0.58, 0.96); // airy pastel sky blue
+        vec3 horiz_col   = vec3(0.86, 0.92, 0.98); // soft sunlit atmospheric mist
+        vec3 ground_col  = vec3(0.42, 0.56, 0.78); // clean distant horizon haze
+
+        vec3 sky = (h >= 0.0)
+            ? mix(horiz_col, mix(mid_sky_col, zenith_col, smoothstep(0.18, 0.85, h)), smoothstep(0.0, 0.42, h))
+            : mix(horiz_col, ground_col, smoothstep(0.0, -0.15, h));
+
+        // Subtle soft afternoon sun halo on the upper-right sky
+        vec3 sun_hint = normalize(vec3(0.45, 0.58, 0.68));
+        float sun_glow = pow(max(dot(ray, sun_hint), 0.0), 10.0) * 0.22;
+        sky += vec3(1.0, 0.96, 0.84) * sun_glow;
+
+        out_color = vec4(sky * clamp(pcs.env_params.x * 0.92, 0.55, 1.05), 1.0);
+        return;
+    }
+
+    vec3 dir = rotate_y(ray, pcs.env_params.y);
     vec3 hdr = textureLod(u_prefiltered_env, dir, pcs.env_params.z).rgb * pcs.env_params.x;
     out_color = vec4(hdr, 1.0);
 }

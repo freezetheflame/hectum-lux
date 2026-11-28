@@ -190,8 +190,20 @@ impl SsaoSystem {
         let blur_set = sets[1];
         let runtime_set = sets[2];
 
-        let raw_ao = Self::create_ao_image(device, allocator, "ssao_raw_r8", extent)?;
-        let blurred_ao = Self::create_ao_image(device, allocator, "ssao_blurred_r8", extent)?;
+        let raw_ao = Self::create_ao_image(
+            device,
+            allocator,
+            "ssao_raw_r8",
+            extent,
+            vk::Format::R8_UNORM,
+        )?;
+        let blurred_ao = Self::create_ao_image(
+            device,
+            allocator,
+            "ssao_blurred_rg16f",
+            extent,
+            vk::Format::R16G16_SFLOAT,
+        )?;
 
         let sys = Self {
             depth_prepass_pipeline,
@@ -229,8 +241,20 @@ impl SsaoSystem {
             Self::destroy_ao_image(device, allocator, &mut self.raw_ao);
             Self::destroy_ao_image(device, allocator, &mut self.blurred_ao);
         }
-        self.raw_ao = Self::create_ao_image(device, allocator, "ssao_raw_r8", extent)?;
-        self.blurred_ao = Self::create_ao_image(device, allocator, "ssao_blurred_r8", extent)?;
+        self.raw_ao = Self::create_ao_image(
+            device,
+            allocator,
+            "ssao_raw_r8",
+            extent,
+            vk::Format::R8_UNORM,
+        )?;
+        self.blurred_ao = Self::create_ao_image(
+            device,
+            allocator,
+            "ssao_blurred_rg16f",
+            extent,
+            vk::Format::R16G16_SFLOAT,
+        )?;
         self.extent = extent;
         self.write_descriptors(device, depth_view);
         Ok(())
@@ -580,10 +604,11 @@ impl SsaoSystem {
         allocator: &mut Allocator,
         name: &str,
         extent: vk::Extent2D,
+        format: vk::Format,
     ) -> Result<AoImage> {
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
-            .format(vk::Format::R8_UNORM)
+            .format(format)
             .extent(vk::Extent3D {
                 width: extent.width.max(1),
                 height: extent.height.max(1),
@@ -630,7 +655,7 @@ impl SsaoSystem {
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(vk::ImageViewType::TYPE_2D)
-            .format(vk::Format::R8_UNORM)
+            .format(format)
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0,

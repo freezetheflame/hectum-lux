@@ -25,6 +25,7 @@ struct MeshVertex {
     vec3 normal;
     vec2 uv;
     vec4 tangent;
+    vec3 smooth_normal;
 };
 
 struct GpuMaterial {

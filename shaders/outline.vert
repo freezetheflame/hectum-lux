@@ -7,6 +7,7 @@ struct MeshVertex {
     vec3 normal;
     vec2 uv;
     vec4 tangent;
+    vec3 smooth_normal;
 };
 
 struct GpuPointLight {
@@ -58,19 +59,20 @@ void main() {
         cross(m[2], m[0]),
         cross(m[0], m[1])
     );
-    vec3 world_normal = normalize(cofactor_mat * v.normal);
+    // Extrude along position-averaged `smooth_normal` (miHoYo / NiloCat technique):
+    // eliminates split-seam cracks at UV/hard-edge boundaries!
+    vec3 world_normal = normalize(cofactor_mat * v.smooth_normal);
 
     vec4 clip_pos = pcs.scene.view_proj * world_pos;
     vec4 clip_normal = pcs.scene.view_proj * vec4(world_normal, 0.0);
 
-    // Clip-space Inverted-Hull extrusion keeps comic ink lines consistent across zoom distances!
+    // NiloCat camera-distance-compensated screen-space extrusion keeps anime ink crisp across zoom levels!
     vec2 screen_n = clip_normal.xy;
     float len2 = dot(screen_n, screen_n);
     vec2 offset_dir = (len2 > 1e-6) ? (screen_n * inversesqrt(len2)) : vec2(0.0);
 
     float width_px = pcs.scene.shadow_tint_outline.w;
-    // Gently attenuate far outlines so distant architecture doesn't turn muddy black
-    float dist_atten = clamp(2.8 / max(clip_pos.w, 0.8), 0.35, 1.15);
+    float dist_atten = clamp(1.65 / sqrt(max(clip_pos.w, 0.5)), 0.45, 1.15);
     vec2 ndc_offset = offset_dir * (width_px * 2.0 * dist_atten) * pcs.scene.screen_params.xy;
 
     clip_pos.xy += ndc_offset * clip_pos.w;

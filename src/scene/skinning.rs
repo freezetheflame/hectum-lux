@@ -221,13 +221,15 @@ pub struct SkinData {
     pub inverse_bind_matrices: Vec<Mat4>,
 }
 
-/// Complete skeleton extracted from a glTF / VRM character file.
+/// Complete skeleton extracted from a glTF / VRM / PMX character file.
 #[derive(Debug, Clone)]
 pub struct SkeletonData {
     pub nodes: Vec<SkeletonNode>,
     pub skins: Vec<SkinData>,
-    /// `+1.0` if Left arm points along `+X` (VRM 1.0), `-1.0` if Left arm points along `-X` (VRM 0.x).
+    /// `+1.0` if Left arm points along `+X` (VRM 1.0 / PMX), `-1.0` if Left arm points along `-X` (VRM 0.x).
     pub left_arm_x_sign: f32,
+    /// Rest-pose downward arm angle in degrees (`~0°` for T-Pose VRM, `~35-45°` for A-Pose MMD PMX).
+    pub rest_arm_droop_deg: f32,
 }
 
 /// Per-vertex skinning weights (`JOINTS_0`, `WEIGHTS_0`) for Linear Blend Skinning.
@@ -245,7 +247,9 @@ impl SkeletonData {
 
         for node in &self.nodes {
             let (delta_rot, delta_pos) = match node.humanoid_bone {
-                Some(bone) => bone_pose_delta(bone, pose, self.left_arm_x_sign),
+                Some(bone) => {
+                    bone_pose_delta(bone, pose, self.left_arm_x_sign, self.rest_arm_droop_deg)
+                }
                 None => (Quat::IDENTITY, Vec3::ZERO),
             };
             let local = Mat4::from_scale_rotation_translation(
@@ -339,12 +343,14 @@ pub fn apply_linear_blend_skinning(
         let rot3 = Mat3::from_mat4(m);
         let norm = (rot3 * Vec3::from_array(v.normal)).normalize_or(Vec3::Y);
         let tan = (rot3 * Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2])).normalize_or(Vec3::X);
+        let smooth_n = (rot3 * Vec3::from_array(v.smooth_normal)).normalize_or(norm);
 
         out.push(MeshVertex {
             position: pos.to_array(),
             normal: norm.to_array(),
             uv: v.uv,
             tangent: [tan.x, tan.y, tan.z, v.tangent[3]],
+            smooth_normal: smooth_n.to_array(),
         });
     }
 }
@@ -359,9 +365,15 @@ fn deg_euler(x_deg: f32, y_deg: f32, z_deg: f32) -> Quat {
 }
 
 /// Computes local bone rotation & optional hip translation offset for each curated pose + live sliders.
-fn bone_pose_delta(bone: HumanoidBone, pose: &PoseConfig, sx: f32) -> (Quat, Vec3) {
-    // `sx = +1.0` when Left arm extends along +X (VRM 1.0); `-1.0` when Left arm extends along -X (VRM 0.x).
-    let arm_extra = pose.arm_relax_deg;
+fn bone_pose_delta(
+    bone: HumanoidBone,
+    pose: &PoseConfig,
+    sx: f32,
+    rest_arm_droop_deg: f32,
+) -> (Quat, Vec3) {
+    // `sx = +1.0` when Left arm extends along +X (VRM 1.0 / PMX); `-1.0` for VRM 0.x.
+    // Subtract `rest_arm_droop_deg` so A-Pose MMD skeletons and T-Pose VRM skeletons reach the same world angle!
+    let arm_extra = pose.arm_relax_deg - rest_arm_droop_deg;
     let (mut rot, pos) = match pose.preset {
         CharacterPose::TPose => (Quat::IDENTITY, Vec3::ZERO),
 
@@ -413,7 +425,10 @@ fn bone_pose_delta(bone: HumanoidBone, pose: &PoseConfig, sx: f32) -> (Quat, Vec
             HumanoidBone::LeftUpperArm => (deg_euler(6.0, 10.0 * sx, -(66.0 + arm_extra) * sx), Vec3::ZERO),
             HumanoidBone::LeftLowerArm => (deg_euler(0.0, 24.0 * sx, -8.0 * sx), Vec3::ZERO),
             HumanoidBone::RightShoulder => (deg_euler(0.0, 0.0, -10.0 * sx), Vec3::ZERO),
-            HumanoidBone::RightUpperArm => (deg_euler(-14.0, -14.0 * sx, -36.0 * sx), Vec3::ZERO),
+            HumanoidBone::RightUpperArm => (
+                deg_euler(-14.0, -14.0 * sx, -(36.0 + rest_arm_droop_deg) * sx),
+                Vec3::ZERO,
+            ),
             HumanoidBone::RightLowerArm => (deg_euler(0.0, -95.0 * sx, -14.0 * sx), Vec3::ZERO),
             HumanoidBone::LeftUpperLeg => (deg_euler(3.0, 4.0 * sx, 4.0 * sx), Vec3::ZERO),
             HumanoidBone::RightUpperLeg => (deg_euler(-5.0, -5.0 * sx, -4.5 * sx), Vec3::ZERO),

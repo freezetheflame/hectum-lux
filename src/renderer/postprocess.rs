@@ -22,9 +22,10 @@ unsafe impl Pod for PostPushConstants {}
 struct TonemapPushConstants {
     params: [f32; 4],
     lens_params: [f32; 4],
+    style_params: [f32; 4],
 }
 
-// SAFETY: `TonemapPushConstants` is `#[repr(C)]` containing solely `[f32; 4]` arrays (`32` bytes, zero padding).
+// SAFETY: `TonemapPushConstants` is `#[repr(C)]` containing solely `[f32; 4]` arrays (`48` bytes, zero padding).
 unsafe impl Zeroable for TonemapPushConstants {}
 // SAFETY: All bit patterns are valid for `f32` arrays.
 unsafe impl Pod for TonemapPushConstants {}
@@ -529,6 +530,7 @@ impl PostProcessSystem {
         dof_strength: f32,
         dof_focus_dist: f32,
         debug_mode: f32,
+        anime_tonemap: bool,
     ) {
         let color_sub = vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -831,6 +833,7 @@ impl PostProcessSystem {
                     dof_focus_dist,
                     if hdr_from_compute { 0.0 } else { 1.0 },
                 ],
+                style_params: [if anime_tonemap { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
             };
             device.cmd_push_constants(
                 cmd,

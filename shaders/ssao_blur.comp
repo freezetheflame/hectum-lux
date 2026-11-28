@@ -4,7 +4,14 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D u_depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D u_raw_ao;
-layout(r8, set = 0, binding = 2) uniform writeonly image2D u_blurred_ao;
+// RG16F output: R = edge-preserving bilateral SSAO, G = linear camera depth (meters) for NiloCat Screen-Space Depth-Rim!
+layout(rg16f, set = 0, binding = 2) uniform writeonly image2D u_blurred_ao;
+
+float linearize_depth(float z_ndc) {
+    const float z_near = 0.1;
+    const float z_far = 250.0;
+    return (z_near * z_far) / max(z_far - z_ndc * (z_far - z_near), 1e-4);
+}
 
 void main() {
     ivec2 size = imageSize(u_blurred_ao);
@@ -18,9 +25,11 @@ void main() {
     float center_d = textureLod(u_depth_tex, center_uv, 0.0).r;
 
     if (center_d >= 0.9999) {
-        imageStore(u_blurred_ao, pix, vec4(1.0));
+        imageStore(u_blurred_ao, pix, vec4(1.0, 250.0, 0.0, 1.0));
         return;
     }
+
+    float center_lin_d = linearize_depth(center_d);
 
     // 5x5 Edge-preserving bilateral filter weighted by spatial Gaussian & depth similarity!
     float total_ao = 0.0;
@@ -42,5 +51,5 @@ void main() {
         }
     }
 
-    imageStore(u_blurred_ao, pix, vec4(total_ao / max(total_w, 1e-4)));
+    imageStore(u_blurred_ao, pix, vec4(total_ao / max(total_w, 1e-4), center_lin_d, 0.0, 1.0));
 }

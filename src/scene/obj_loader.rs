@@ -160,11 +160,13 @@ pub fn load_obj_normalized(file_name: &str, target_max_extent: f32) -> Result<Cp
         let vertices: Vec<MeshVertex> = positions
             .iter()
             .zip(smooth_normals.iter())
-            .map(|(&pos, &n)| MeshVertex {
-                position: pos.to_array(),
-                normal: n.normalize_or(Vec3::Y).to_array(),
-                uv: [0.0, 0.0],
-                tangent: [1.0, 0.0, 0.0, 1.0],
+            .map(|(&pos, &n)| {
+                MeshVertex::new(
+                    pos.to_array(),
+                    n.normalize_or(Vec3::Y).to_array(),
+                    [0.0, 0.0],
+                    [1.0, 0.0, 0.0, 1.0],
+                )
             })
             .collect();
 
@@ -199,16 +201,17 @@ pub fn load_obj_normalized(file_name: &str, target_max_extent: f32) -> Result<Cp
                 .unwrap_or(Vec3::Y);
 
             let new_idx = vertices.len() as u32;
-            vertices.push(MeshVertex {
-                position: pos.to_array(),
-                normal: norm.to_array(),
-                uv: uv.to_array(),
-                tangent: [1.0, 0.0, 0.0, 1.0],
-            });
+            vertices.push(MeshVertex::new(
+                pos.to_array(),
+                norm.to_array(),
+                uv.to_array(),
+                [1.0, 0.0, 0.0, 1.0],
+            ));
             unique_map.insert(corner, new_idx);
             indices.push(new_idx);
         }
     }
+    crate::scene::mesh::bake_smooth_normals(&mut vertices);
 
     log::info!(
         "Loaded OBJ '{}': {} vertices, {} triangles (authored normals)",

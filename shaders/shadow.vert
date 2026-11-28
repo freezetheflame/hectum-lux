@@ -7,6 +7,7 @@ struct MeshVertex {
     vec3 normal;
     vec2 uv;
     vec4 tangent;
+    vec3 smooth_normal;
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer VertexBuffer {

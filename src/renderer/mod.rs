@@ -379,7 +379,12 @@ impl Renderer {
             .iter()
             .map(|m| GpuMaterial {
                 base_color_factor: m.base_color_factor,
-                mr_ao_emissive: [m.metallic_factor, m.roughness_factor, m.alpha_cutoff, 1.0],
+                mr_ao_emissive: [
+                    m.metallic_factor,
+                    m.roughness_factor,
+                    m.alpha_cutoff,
+                    m.material_class,
+                ],
                 tex_indices: [
                     map_tex(m.albedo_tex),
                     map_tex(m.normal_tex),
@@ -1779,6 +1784,11 @@ impl Renderer {
             }
 
             if scene.environment.show_skybox {
+                let sky_mode = if scene.style.shading_style == crate::scene::ShadingStyle::GenshinToon {
+                    2.0
+                } else {
+                    show_skybox_f
+                };
                 let skybox_pcs = SkyboxPushConstants {
                     inv_view_proj: inv_view_proj_mat.to_cols_array_2d(),
                     camera_pos: [eye.x, eye.y, eye.z, 1.0],
@@ -1786,7 +1796,7 @@ impl Renderer {
                         scene.environment.intensity,
                         env_rot_rad,
                         skybox_blur_lod,
-                        show_skybox_f,
+                        sky_mode,
                     ],
                 };
                 self.ctx.device.cmd_bind_pipeline(
@@ -1837,6 +1847,7 @@ impl Renderer {
             } else {
                 scene.debug_view.shader_id()
             },
+            scene.style.shading_style == crate::scene::ShadingStyle::GenshinToon && !use_path_tracing,
         );
 
         // --- PASS 2: Studio UI Overlay Dynamic Rendering ---
